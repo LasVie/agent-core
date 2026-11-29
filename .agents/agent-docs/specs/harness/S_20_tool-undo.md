@@ -105,7 +105,7 @@ files:
 ### 撤销动作的顺序与执行
 
 单个操作内依次执行：`STOP`（按 pid 停止所在进程组，pid 与自身同组时只停该进程，并核对启动时间）→ `COMMAND`（声明的撤销命令或撤销工具、
-由全局包列表生成的命令；shell 命令先过 `check_injection`，若 `PermissionInterruptRail` 提供 `engine` 属性则再按全局策略复查）→
+由全局包列表生成的命令；shell 命令先过 `check_injection`，再用已挂载 `PermissionInterruptRail` 的 `engine` 按全局策略复查，`DENY` 则不执行）→
 `WRITE`/`DELETE`（写回改前内容或删除，目录只在为空时删除）→ `REMOVE_ENV`/`RESTORE_ENV`（按改前包列表重装）→ `EXTERNAL`（写回外部路径备份）。
 命令与工具在 agent 的执行环境中直接调用，不经过模型与 rail。`UndoApproval.cancelled_actions` 中的动作记 `CANCELLED`。
 
@@ -125,5 +125,6 @@ files:
 
 - `S_04`（rails）：事件路由与优先级规则；本模块只用已有事件。
 - `S_05`（工具契约）：依赖 `ToolCard.parallel_safe` 与 bash/code 卡片的 `input_params`；开启时给二者追加 `side_effect`、`reverse_command`、`external_paths`。
-- `S_08`（安全引擎）：撤销命令复用 `check_injection` 与 `PermissionInterruptRail` 的权限引擎。
+- `S_08`（安全引擎）：撤销命令复用 `check_injection` 与 `PermissionInterruptRail.engine`。
+- MCP：`McpToolCard.annotations`（`core/foundation/tool/mcp/base.py`，由 stdio / sse / playwright / streamable-http 客户端填写）。声明表未登记的 MCP 工具：服务器标 `readOnlyHint=True` 时不记录，否则记录并视为不可撤销；宿主声明优先。
 - `S_09`（工作空间）：扫描目录取 `workspace_root` 或 agent 工作区，`memory`、`coding_memory` 节点排除在扫描外。
