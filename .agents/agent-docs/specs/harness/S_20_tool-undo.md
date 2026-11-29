@@ -12,6 +12,7 @@ files:
 - openjiuwen/harness/undo/planning.py
 - openjiuwen/harness/undo/models.py
 - openjiuwen/harness/undo/store.py
+- openjiuwen/harness/undo/tool.py
 ---
 
 # S_20 工具操作撤销（记录、撤销单与确认后执行）
@@ -21,7 +22,7 @@ files:
 | 项 | 值 |
 |---|---|
 | 类型 | spec |
-| 关联模块 | `openjiuwen/harness/undo/`（`manager.py` / `rail.py` / `planning.py` / `models.py` / `store.py` / `workspace.py` / `manifest.py` / `objects.py` / `effects.py` / `dependencies.py` / `external.py` / `processes.py` / `lock.py`） |
+| 关联模块 | `openjiuwen/harness/undo/`（`manager.py` / `rail.py` / `tool.py` / `planning.py` / `models.py` / `store.py` / `workspace.py` / `manifest.py` / `objects.py` / `effects.py` / `dependencies.py` / `external.py` / `processes.py` / `lock.py`） |
 | 关联设计 | `D-20261129-1937-tool-undo` |
 | 关联 feature | `F_20261130_0350_tool-undo` |
 | 最近一次修订日期 | 2026-11-30 |
@@ -60,6 +61,9 @@ files:
    执行过声明撤销命令或撤销工具的撤销记录为 `IRREVERSIBLE`（该命令没有反向）。
 10. **一个目录一个会话**：工作区锁被其他会话持有时，本会话该轮不记录任何操作、照常运行，并发一次 `UndoEventKind.UNAVAILABLE`。
 11. **存储在工作区外**：`storage_dir` 位于工作区内时绑定失败（`check_workspace`）。
+12. **模型的撤销必经人确认**：`undo_operations` 每次调用都由 `UndoConfirmRail` 先 `plan_undo(initiator=MODEL)`，以撤销单发起确认中断
+    （`InterruptRequest.metadata["undo_plan"]`），不适用自动确认；人批准后 rail 把撤销单号写进调用参数，工具才 `apply_undo`；人拒绝时作废撤销单、不执行工具。
+    编号不存在或灰显时直接拒绝调用，不打扰人。模型发起的撤销说明只作为工具结果返回，不进待写说明。
 
 ## 接口契约
 
@@ -67,8 +71,9 @@ files:
 
 | 方法 | 语义 |
 |---|---|
-| `UndoManager(*, kv_store=None, storage_dir=None, workspace_root=None, dependency_dirs=..., build_output_dirs=..., file_size_cap=1<<30, use_clones=True, declarations=None, outward_commands=..., on_event=None)` | 缺省 kv 为 `storage_dir/undo.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/undo`。`workspace_root` 指定扫描目录，缺省为 agent 工作区 |
-| `rail() -> UndoRail` | 注册到 DeepAgent |
+| `UndoManager(*, kv_store=None, storage_dir=None, workspace_root=None, dependency_dirs=..., build_output_dirs=..., file_size_cap=1<<30, use_clones=True, declarations=None, outward_commands=..., on_event=None, model_tool=True)` | 缺省 kv 为 `storage_dir/undo.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/undo`。`workspace_root` 指定扫描目录，缺省为 agent 工作区 |
+| `rails() -> list` | 要注册到 DeepAgent 的全部 rail：`UndoRail`，`model_tool` 为真时再加 `UndoConfirmRail` |
+| `rail() -> UndoRail` | 只取记录 rail |
 | `async list_rounds(session_id, *, limit=None) -> list[RoundView]` | 新轮在前；每轮只含 `planning.listed` 为真的操作 |
 | `async plan_undo(session_id, op_ids, *, initiator=HUMAN, reason="") -> UndoPlan` | 见不变量 4–7；所选操作不存在、已撤销或有 blockers 时抛 `BaseError` |
 | `async apply_undo(approval, *, round_number=None) -> UndoResult` | 见不变量 4、7–9；返回含每个动作结果与给模型的 `note` |
@@ -84,6 +89,18 @@ files:
 | `BEFORE_TOOL_CALL`（内层） | 1 | 在其他 rail 决定调用会运行之后记录意图并扫描 |
 | `AFTER_TOOL_CALL` / `ON_TOOL_EXCEPTION`（内层） | 1000000 | 在其他 rail 改写结果之前扫描并完成记录 |
 | `AFTER_INVOKE`（外层） | 1 | 保存最新扫描为基线、发 `ROUND_READY`（附本轮 `RoundView`） |
+
+### 模型工具（`harness/undo/tool.py`）
+
+`model_tool` 为真时 `UndoRail.init` 注册两个工具（卸载时按卡片身份移除）：
+
+| 工具 | 参数 | 结果 |
+|---|---|---|
+| `list_undo_operations` | `rounds`（可选，缺省 5） | 最近几轮的操作：`#n 工具: 摘要 — undoable: … / cannot be undone: … / undone by #m` |
+| `undo_operations` | `op_ids`（必填）、`reason`（必填） | 经确认后执行，返回撤销说明；未经确认的调用返回错误 |
+
+两个工具都在 `UNTRACKED_TOOLS` 中：列清单不是操作，撤销由 `apply_undo` 自己记录。人的答复为 `ConfirmPayload`；dict 答复还可带
+`include_changed`、`cancelled_actions`（同 `UndoApproval`）。
 
 ### 撤销动作的顺序与执行
 
