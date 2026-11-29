@@ -1,0 +1,300 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Workspace files: what each call changed, undo, take-along, later edits, redo, restarts (V-01–V-06, V-09, V-12, V-16).
+
+The example of the design: round 3 "make the report" runs ``gen.py``, which
+creates report.md and changes data/a.csv; hello.txt is changed in two rounds.
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from openjiuwen.core.common.exception.errors import BaseError
+from openjiuwen.core.foundation.store.kv.in_memory_kv_store import InMemoryKVStore
+from openjiuwen.core.foundation.tool import Tool, ToolCard
+from openjiuwen.harness.undo import OpStatus, UndoApproval, UndoStatus
+from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
+from tests.unit_tests.fixtures.mock_llm import create_tool_call_response
+from tests.unit_tests.harness.undo.support import (  # noqa: F401
+    agent,
+    bash,
+    calls,
+    manager,
+    messages_seen,
+    model,
+    ops,
+    rounds_of,
+    runner,
+    undo,
+)
+
+GEN = "python3 -c \"open('report.md','w').write('report'); open('data/a.csv','w').write('B')\""
+
+
+def _workspace(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / "data").mkdir(parents=True)
+    (ws / "data" / "a.csv").write_text("A")
+    (ws / "hello.txt").write_text("hello")
+    return ws
+
+
+@pytest.mark.asyncio
+async def test_a_round_lists_each_call_that_changed_something(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    llm = model(
+        bash(GEN, "c1"),
+        create_tool_call_response("read_file", json.dumps({"file_path": str(ws / "hello.txt")}), tool_call_id="c2"),
+        bash("ls", "c3"),
+        bash("git push origin main", "c4"),
+    )
+    with scripted(llm):
+        await run(agent(ws, um), "make the report", "s1")
+
+    [round_view] = await um.list_rounds("s1")
+    assert round_view.query == "make the report"
+    by_command = {op.args_summary: op for op in round_view.operations}
+    assert set(by_command) == {GEN, "git push origin main"}, "reads and calls that changed nothing are not listed"
+    gen = by_command[GEN]
+    assert gen.undoable and gen.files == ["data/a.csv", "report.md"]
+    assert gen.undo == ["write back data/a.csv", "delete report.md"]
+    push = by_command["git push origin main"]
+    assert not push.undoable and "git push" in push.reason, "an outward command is listed greyed with its reason"
+
+
+@pytest.mark.asyncio
+async def test_undo_puts_the_files_back_and_tells_the_model_next_round(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    ag = agent(ws, um)
+    llm = model()
+    rounds_of(llm, [bash(GEN, "c1")], [])
+    with scripted(llm):
+        await run(ag, "make the report", "s1")
+        before_undo = len(messages_seen(llm))
+        _, result = await undo(um, [1])
+        await run(ag, "what is in a.csv?", "s1")
+
+    assert result.status == UndoStatus.COMPLETED
+    assert not (ws / "report.md").exists() and (ws / "data/a.csv").read_text() == "A"
+    seen = messages_seen(llm)
+    notes = [text for text in seen if text.startswith(("[撤销]", "[Undo]"))]
+    assert len(notes) == 1 and "#1" in notes[0] and "report.md" in notes[0]
+    assert seen.index(notes[0]) > before_undo - 1, "the note reaches the model in the next round"
+    assert "make the report" in seen, "the conversation itself is kept: only a note is added"
+    listed = await ops(um)
+    assert listed[GEN].undone_by == 2 and listed["#1"].undo_of == [1], "the undo is an operation of its own"
+
+
+@pytest.mark.asyncio
+async def test_changes_by_a_script_or_an_in_place_edit_are_found(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    edit = "python3 -c \"import pathlib; p=pathlib.Path('hello.txt'); p.write_text(p.read_text().upper())\""
+    script = "mkdir -p out/deep && for i in 1 2 3; do echo $i > out/deep/f$i.txt; done && rm data/a.csv"
+    with scripted(model(bash(edit, "c1"), bash(script, "c2"))):
+        await run(agent(ws, um), "edit", "s1")
+        assert (ws / "hello.txt").read_text() == "HELLO"
+        listed = await ops(um)
+        assert listed[script].files == ["data/a.csv", "out", "out/deep", "out/deep/f1.txt", "out/deep/f2.txt",
+                                        "out/deep/f3.txt"]
+        _, result = await undo(um, [1, 2])
+
+    assert result.status == UndoStatus.COMPLETED
+    assert (ws / "hello.txt").read_text() == "hello" and (ws / "data/a.csv").read_text() == "A"
+    assert not (ws / "out").exists(), "directories the call created are removed too"
+
+
+@pytest.mark.asyncio
+async def test_undoing_an_older_change_takes_the_later_ones_on_the_same_file_along(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    ag = agent(ws, um)
+    llm = model()
+    rounds_of(llm, [bash("printf world > hello.txt", "c1")], [bash("printf 'world!!' > hello.txt", "c2")],
+              [bash("printf x > other.txt", "c3")])
+    with scripted(llm):
+        for query in ("round 1", "round 2", "round 3"):
+            await run(ag, query, "s1")
+        plan = await um.plan_undo("s1", [1])
+        result = await um.apply_undo(UndoApproval(plan_id=plan.plan_id))
+
+    assert [(op.op_id, op.pulled_in) for op in plan.operations] == [(2, True), (1, False)], "newest first"
+    assert result.status == UndoStatus.COMPLETED
+    assert (ws / "hello.txt").read_text() == "hello"
+    assert (ws / "other.txt").read_text() == "x", "an operation on another file stays"
+
+
+@pytest.mark.asyncio
+async def test_a_file_the_person_changed_afterwards_is_kept_unless_included(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    ag = agent(ws, um)
+    llm = model()
+    rounds_of(llm, [bash(GEN, "c1")], [bash("printf world > hello.txt", "c2")])
+    with scripted(llm):
+        await run(ag, "make the report", "s1")
+        (ws / "data/a.csv").write_text("B plus my edit")
+        plan, result = await undo(um, [1])
+        assert plan.changed_after == ["data/a.csv"]
+        assert (ws / "data/a.csv").read_text() == "B plus my edit" and not (ws / "report.md").exists()
+        [kept] = [a for a in result.operations[0].actions if a.target == "data/a.csv"]
+        assert kept.outcome.value == "kept"
+
+        await run(ag, "change hello", "s1")  # #3; #2 was the undo.
+    (ws / "hello.txt").write_text("world, edited")
+    _, result = await undo(um, [3], include_changed=["hello.txt"])
+    assert (ws / "hello.txt").read_text() == "hello", "included: overwritten with the content before the agent"
+
+
+@pytest.mark.asyncio
+async def test_a_second_session_in_the_same_workspace_runs_without_undo(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    with scripted(model(bash("printf 1 > one.txt", "c1"))):
+        await run(agent(ws, um), "first", "s1")
+    with scripted(model(bash("printf 2 > two.txt", "c2"))):
+        result = await run(agent(ws, um), "second", "s2")
+    assert (ws / "two.txt").read_text() == "2", "the second session's round still runs"
+    assert result.get("result_type") != "error"
+    assert await um.list_rounds("s2") == [], "but nothing of it is recorded"
+    assert um.release_session("s1")
+    with scripted(model(bash("printf 3 > three.txt", "c3"))):
+        await run(agent(ws, um), "third", "s2")
+    assert [op.files for r in await um.list_rounds("s2") for op in r.operations] == [["three.txt"]]
+
+
+@pytest.mark.asyncio
+async def test_an_undo_can_be_undone_again(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    with scripted(model(bash(GEN, "c1"))):
+        await run(agent(ws, um), "make the report", "s1")
+    await undo(um, [1])
+    assert not (ws / "report.md").exists()
+
+    _, result = await undo(um, [2])  # #2 is the undo of #1.
+    assert result.status == UndoStatus.COMPLETED
+    assert (ws / "report.md").read_text() == "report" and (ws / "data/a.csv").read_text() == "B"
+    listed = {op.op_id: op for round_view in await um.list_rounds("s1") for op in round_view.operations}
+    assert listed[1].undone_by == 2 and listed[2].undone_by == 3 and listed[3].undo_of == [2]
+
+
+@pytest.mark.asyncio
+async def test_writing_calls_of_one_step_run_one_at_a_time(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    slow = {"command": "sleep 0.5; printf a > a.txt", "side_effect": "none"}
+    fast = {"command": "printf b > b.txt", "side_effect": "none"}
+    with scripted(model(calls(("bash", slow, "c1"), ("bash", fast, "c2")))):
+        await run(agent(ws, um), "both", "s1")
+
+    listed = await ops(um)
+    assert listed[slow["command"]].files == ["a.txt"] and listed[fast["command"]].files == ["b.txt"]
+
+
+class _UndoWhileRunning(Tool):
+    """A tool that asks for an undo while its own round runs."""
+
+    def __init__(self, undo_manager):
+        super().__init__(ToolCard(id="try_undo", name="try_undo", description="try undo",
+                                  input_params={"type": "object", "properties": {}}))
+        self.undo_manager = undo_manager
+        self.error = None
+
+    async def invoke(self, inputs, **kwargs):
+        try:
+            await self.undo_manager.plan_undo("s1", [1])
+        except BaseError as exc:
+            self.error = str(exc)
+        return {"ok": True}
+
+    async def stream(self, inputs, **kwargs):
+        yield await self.invoke(inputs, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_person_cannot_undo_while_the_round_runs(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    probe = _UndoWhileRunning(um)
+    with scripted(model(bash(GEN, "c1"), create_tool_call_response("try_undo", "{}", tool_call_id="c2"))):
+        await run(agent(ws, um, tools=[probe]), "go", "s1")
+    assert probe.error is not None and "running" in probe.error
+    assert (ws / "report.md").exists()
+
+
+class _BrokenStore(InMemoryKVStore):
+    async def set(self, key, value):
+        if ":op:" in key:
+            raise OSError("disk full")
+        await super().set(key, value)
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_cannot_be_recorded_does_not_run(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path, kv_store=_BrokenStore())
+    with scripted(model(bash("printf x > never.txt", "c1"))) as llm:
+        await run(agent(ws, um), "go", "s1")
+    assert not (ws / "never.txt").exists()
+    assert any("could not record" in text for text in messages_seen(llm)), "the model is told why"
+
+
+@pytest.mark.asyncio
+async def test_records_survive_a_restart(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    kv = InMemoryKVStore()
+    um = manager(tmp_path, kv_store=kv)
+    with scripted(model(bash(GEN, "c1"))):
+        await run(agent(ws, um), "make the report", "s1")
+    stale = (await um._undo_store().ops("s1"))[0].model_copy(update={"op_id": 7, "status": OpStatus.INTENDED})
+    await um._undo_store().put_op(stale)  # A call whose process died before it finished.
+
+    fresh = manager(tmp_path, kv_store=kv)
+    agent(ws, fresh)  # Binds the workspace like the host does on start.
+    with scripted(model()):
+        await run(agent(ws, fresh), "hello again", "s1")
+    listed = {op.op_id: op for round_view in await fresh.list_rounds("s1") for op in round_view.operations}
+    assert "outcome is unknown" in listed[7].reason and not listed[7].undoable
+    _, result = await undo(fresh, [1])
+    assert result.status == UndoStatus.COMPLETED and not (ws / "report.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_call_paused_for_confirmation_is_recorded_once_when_it_runs(tmp_path, runner):
+    from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmInterruptRail
+    from tests.unit_tests.fixtures.deep_agent_interrupts import APPROVE, by_call_id, pending
+
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    ag = agent(ws, um, rails=[ConfirmInterruptRail(tool_names=["bash"])])
+    with scripted(model(bash("printf x > asked.txt && git push", "c1", side_effect="irreversible"))):
+        paused = await run(ag, "go", "s1")
+        assert [call_id for call_id, _ in pending(paused)] == ["c1"]
+        assert await ops(um) == {}, "a call waiting for a person has not changed anything yet"
+        await run(ag, by_call_id("c1", APPROVE), "s1")
+
+    assert (ws / "asked.txt").read_text() == "x"
+    assert [view.files for view in (await ops(um)).values()] == [["asked.txt"]]
+
+
+@pytest.mark.asyncio
+async def test_a_plan_whose_files_changed_before_confirmation_is_refused(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    with scripted(model(bash(GEN, "c1"))):
+        await run(agent(ws, um), "make the report", "s1")
+    plan = await um.plan_undo("s1", [1])
+    assert plan.changed_after == []
+    (ws / "data/a.csv").write_text("edited while the confirmation was open")
+
+    with pytest.raises(BaseError, match="changed since it was shown"):
+        await um.apply_undo(UndoApproval(plan_id=plan.plan_id))
+    assert (ws / "report.md").exists(), "nothing ran"
+    again = await um.plan_undo("s1", [1])
+    assert again.changed_after == ["data/a.csv"]
+
