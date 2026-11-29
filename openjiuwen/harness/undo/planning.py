@@ -1,0 +1,130 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Which operations an undo must take along, and what undoing each one does.
+
+Pure functions over operation records. An operation's *objects* are the keys of
+its changes. Two objects are the same when their kind and key match; a workspace
+or outside path is also the same as anything below it, and an environment is the
+same as each package in it. Undoing an operation takes along every later
+operation, not yet undone, that changed one of its objects, and so on; all of
+them are undone newest first.
+"""
+
+from __future__ import annotations
+
+from typing import Callable
+
+from openjiuwen.harness.undo.effects import EffectCategory
+from openjiuwen.harness.undo.manifest import Entry, EntryKind
+from openjiuwen.harness.undo.models import Change, ChangeKind, OperationRecord, OpStatus
+
+Obj = tuple[ChangeKind, str]
+
+
+def objects(record: OperationRecord) -> set[Obj]:
+    keys = {(change.kind, change.key) for change in record.changes}
+    if record.undo_tool:  # A reverse command touches something no scan sees; only this operation owns it.
+        keys.add((ChangeKind.PROCESS, f"command:{record.op_id}"))
+    return keys
+
+
+def _below(child: str, parent: str) -> bool:
+    return child == parent or child.startswith(parent.rstrip("/") + "/")
+
+
+def related(left: Obj, right: Obj) -> bool:
+    (left_kind, left_key), (right_kind, right_key) = left, right
+    if left_kind == right_kind:
+        if left_kind in (ChangeKind.PATH, ChangeKind.EXTERNAL):
+            return _below(left_key, right_key) or _below(right_key, left_key)
+        return left_key == right_key
+    kinds = {left_kind, right_kind}
+    if kinds == {ChangeKind.ENVIRONMENT, ChangeKind.PACKAGE}:
+        env, package = (left_key, right_key) if left_kind == ChangeKind.ENVIRONMENT else (right_key, left_key)
+        return package.startswith(env + "::")
+    return False
+
+
+def listed(record: OperationRecord) -> bool:
+    """Whether the operation appears in the undo list: it changed something or acts outside the workspace."""
+    return bool(
+        record.changes or record.undo_of or record.generated_undo or record.generated_cannot
+        or record.pid is not None or record.external_backups
+        or record.category in (EffectCategory.REVERSIBLE, EffectCategory.IRREVERSIBLE)
+    )
+
+
+def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda _digest: True) -> list[str]:
+    """Why (part of) the operation cannot be undone; empty when all of it can.
+
+    ``has_object`` says whether a file digest is still in the object store.
+    """
+    reasons: list[str] = []
+    if record.status == OpStatus.INTENDED:
+        reasons.append("its outcome is unknown: the process stopped before the call finished")
+    if record.category == EffectCategory.IRREVERSIBLE:
+        reasons.append(record.detail or "it acts outside the workspace in a way that cannot be undone")
+    elif record.category == EffectCategory.REVERSIBLE and not record.undo_args:
+        reasons.append("no undo command was given for its effect outside the workspace")
+    reasons.extend(record.generated_cannot)
+    for change in record.changes:
+        if change.kind == ChangeKind.ENVIRONMENT and change.before is not None and change.after is None:
+            reasons.append(f"the environment {change.key} was deleted; recreate it by hand")
+        elif change.kind == ChangeKind.PATH and change.before is not None:
+            entry = Entry.from_list(change.before)
+            if entry.kind == EntryKind.SKIPPED or (entry.kind == EntryKind.FILE and not has_object(entry.digest)):
+                reasons.append(f"the earlier content of {change.key} was not stored")
+    for backup in record.external_backups:
+        if backup.error is not None:
+            reasons.append(f"{backup.path} was not backed up: {backup.error}")
+    return reasons
+
+
+def closure(records: list[OperationRecord], selected: set[int]) -> list[OperationRecord]:
+    """The selected operations and every later one, not yet undone, sharing an object; newest first."""
+    chosen = {record.op_id: record for record in records if record.op_id in selected}
+    pending = list(chosen.values())
+    while pending:
+        current = pending.pop()
+        mine = objects(current)
+        for later in records:
+            if later.op_id <= current.op_id or later.op_id in chosen or later.undone_by is not None:
+                continue
+            if any(related(a, b) for a in mine for b in objects(later)):
+                chosen[later.op_id] = later
+                pending.append(later)
+    return sorted(chosen.values(), key=lambda record: record.op_id, reverse=True)
+
+
+def path_changes(record: OperationRecord) -> list[Change]:
+    return [change for change in record.changes if change.kind == ChangeKind.PATH]
+
+
+def summary(record: OperationRecord) -> list[str]:
+    """What undoing the operation does, one short line per kind of action."""
+    lines: list[str] = []
+    if record.pid is not None:
+        lines.append(f"stop background process {record.pid}")
+    if record.undo_tool:
+        command = (record.undo_args or {}).get("command")
+        lines.append(f"run {command}" if command else f"call {record.undo_tool}")
+    lines.extend(f"run {command}" for command in record.generated_undo)
+    for change in record.changes:
+        if change.kind == ChangeKind.ENVIRONMENT and change.before is None:
+            lines.append(f"delete the environment {change.key}")
+    envs = sorted(env for env, before in record.packages_before.items() if before is not None)
+    lines.extend(f"restore the packages of {env}" for env in envs)
+    paths = path_changes(record)
+    deletes = [c.key for c in paths if c.before is None and c.after is not None]
+    writes = [c.key for c in paths if c.before is not None and Entry.from_list(c.before).kind != EntryKind.DIR]
+    if writes:
+        lines.append("write back " + _names(writes))
+    if deletes:
+        lines.append("delete " + _names(deletes))
+    lines.extend(f"put back {backup.path}" for backup in record.external_backups if backup.error is None)
+    return lines
+
+
+def _names(paths: list[str], limit: int = 3) -> str:
+    shown = ", ".join(paths[:limit])
+    return shown if len(paths) <= limit else f"{shown} and {len(paths) - limit} more"

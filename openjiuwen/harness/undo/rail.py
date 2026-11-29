@@ -1,0 +1,128 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""UndoRail: the DeepAgent side of tool undo.
+
+Hooks and where they run (see ``rails/AGENTS.md`` for the routing):
+
+- ``BEFORE_INVOKE`` (outer DeepAgent): hold the workspace for the session, number
+  the round, give the model the notes of undos done since the last round, start
+  the session's first workspace scan. Runs first in its chain, so the model sees
+  the notes in this round. A failure stops the round (``AbortError``).
+- ``BEFORE_TOOL_CALL`` (inner ReAct): scan and record the intent of a call that may
+  change something. Runs last, after permission and interrupt rails decided
+  whether the call runs.
+- ``AFTER_TOOL_CALL`` / ``ON_TOOL_EXCEPTION`` (inner ReAct): scan again and record
+  what the call changed. Runs first, before other rails rewrite the result.
+- ``AFTER_INVOKE`` (outer DeepAgent): publish the round's undo list.
+
+The workspace and sys_operation are injected before ``init``. A sandboxed
+sys_operation means the workspace is not on this machine, so its files are not
+scanned.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from openjiuwen.core.common.exception.codes import StatusCode
+from openjiuwen.core.common.exception.errors import BaseError, build_error
+from openjiuwen.core.runner.callback.errors import AbortError
+from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, AgentCallbackEvent
+from openjiuwen.core.sys_operation.base import OperationMode
+from openjiuwen.harness.rails.base import DeepAgentRail
+
+if TYPE_CHECKING:
+    from openjiuwen.core.sys_operation import SysOperation
+    from openjiuwen.harness.deep_agent import DeepAgent
+    from openjiuwen.harness.undo.manager import UndoManager
+    from openjiuwen.harness.workspace.workspace import Workspace
+
+# Give pending undo notes before any other rail's BEFORE_INVOKE reads the context.
+_ROUND_PRIORITY = 10_000
+# Read a tool's outcome before any other rail rewrites it.
+_OUTCOME_PRIORITY = 1_000_000
+# The agent's memory is kept on purpose; its directories stay out of the scans.
+_KEPT_NODES = ("memory", "coding_memory")
+
+
+class UndoRail(DeepAgentRail):
+    """Records what every tool call changes, round by round."""
+
+    # Lowest tier: the intent is recorded after every other rail decided the call runs.
+    priority = 1
+
+    def __init__(self, manager: "UndoManager"):
+        super().__init__()
+        self._manager = manager
+        self._deep_agent: "DeepAgent | None" = None
+
+    def callback_priority(self, event: AgentCallbackEvent) -> int:
+        if event == AgentCallbackEvent.BEFORE_INVOKE:
+            return _ROUND_PRIORITY
+        if event in (AgentCallbackEvent.AFTER_TOOL_CALL, AgentCallbackEvent.ON_TOOL_EXCEPTION):
+            return _OUTCOME_PRIORITY
+        return self.priority
+
+    @property
+    def deep_agent(self) -> "DeepAgent | None":
+        """The agent this rail is mounted on; its tools run undo commands."""
+        return self._deep_agent
+
+    def init(self, agent) -> None:
+        self._deep_agent = agent
+        self._manager.prepare_agent(agent)
+
+    def uninit(self, agent) -> None:
+        if self._deep_agent is agent:
+            self._deep_agent = None
+
+    def set_workspace(self, workspace: "Workspace") -> None:
+        super().set_workspace(workspace)
+        self._bind()
+
+    def set_sys_operation(self, sys_operation: "SysOperation") -> None:
+        super().set_sys_operation(sys_operation)
+        self._bind()
+
+    def _bind(self) -> None:
+        if self.workspace is None:
+            return
+        sandboxed = getattr(self.sys_operation, "mode", OperationMode.LOCAL) == OperationMode.SANDBOX
+        # A host whose agent edits another directory than its workspace (the CLI edits the cwd) names it.
+        target = self._manager.workspace_root or self.workspace.root_path
+        root = Path(target).expanduser().resolve()
+        kept = set()
+        for node in _KEPT_NODES:
+            path = self.workspace.get_node_path(node)
+            if path is not None:
+                resolved = Path(path).expanduser().resolve()
+                if root in resolved.parents:
+                    kept.add(resolved.relative_to(root).as_posix())
+        self._manager.bind_workspace(root, sandboxed=sandboxed, kept_dirs=frozenset(kept))
+
+    async def before_invoke(self, ctx: AgentCallbackContext) -> None:
+        if ctx.session is None or self._deep_agent is None:
+            return
+        self._manager.prepare_agent(self._deep_agent)  # Tools may have been reloaded.
+        try:
+            await self._manager.begin_round(ctx.session, self._deep_agent, getattr(ctx.inputs, "query", None))
+        except Exception as exc:  # Plain callback errors are only logged; abort to stop the round.
+            error = exc if isinstance(exc, BaseError) else build_error(
+                StatusCode.DEEPAGENT_RUNTIME_ERROR, cause=exc, error_msg=f"undo round start failed: {exc}",
+            )
+            raise AbortError(reason=str(error), cause=error) from exc
+
+    async def before_tool_call(self, ctx: AgentCallbackContext) -> None:
+        if ctx.session is not None:
+            await self._manager.before_tool(ctx.session, ctx)
+
+    async def after_tool_call(self, ctx: AgentCallbackContext) -> None:
+        await self._manager.after_tool(ctx, ctx.exception)
+
+    async def on_tool_exception(self, ctx: AgentCallbackContext) -> None:
+        await self._manager.after_tool(ctx, ctx.exception)
+
+    async def after_invoke(self, ctx: AgentCallbackContext) -> None:
+        if ctx.session is not None:
+            await self._manager.end_round(ctx.session)
