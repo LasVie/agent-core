@@ -36,7 +36,7 @@ def manager(tmp_path: Path, **kwargs) -> UndoManager:
     return UndoManager(storage_dir=tmp_path / "undo", **kwargs)
 
 
-def agent(ws: Path, undo: UndoManager, tools=(), rails=()):
+def agent(ws: Path, undo: UndoManager, tools=(), rails=(), **options):
     card = SysOperationCard(
         id=f"undo_{uuid.uuid4().hex[:8]}", mode=OperationMode.LOCAL,
         work_config=LocalWorkConfig(work_dir=str(ws), shell_allowlist=None),
@@ -46,7 +46,7 @@ def agent(ws: Path, undo: UndoManager, tools=(), rails=()):
         model=fake_model(), card=AgentCard(id=f"undo_{uuid.uuid4().hex[:8]}", name="UndoTest"),
         workspace=str(ws), sys_operation=Runner.resource_mgr.get_sys_operation(card.id),
         rails=[SysOperationRail(), *undo.rails(), *rails], tools=list(tools),
-        enable_task_loop=False, max_iterations=10, system_prompt="Follow the scripted model.",
+        enable_task_loop=False, max_iterations=10, system_prompt="Follow the scripted model.", **options,
     )
 
 
