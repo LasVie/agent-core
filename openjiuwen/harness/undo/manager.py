@@ -302,7 +302,8 @@ class UndoManager:
                     required.append(SIDE_EFFECT_ARG)
         for card in manager.list():
             name = getattr(card, "name", "")
-            if hasattr(card, "parallel_safe") and self._tracked(name, card):
+            # An MCP tool's hints sit on the server's card, not on the agent's copy.
+            if hasattr(card, "parallel_safe") and self._tracked(name, self._mcp_card(name) or card):
                 card.parallel_safe = False  # The scans around a call must not see another call's changes.
 
     def release_session(self, session_id: str) -> bool:

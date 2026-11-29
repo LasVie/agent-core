@@ -117,6 +117,11 @@ class PermissionInterruptRail(ConfirmInterruptRail):
             self._engine._model_name,
         )
 
+    @property
+    def engine(self) -> PermissionEngine:
+        """The permission engine this rail evaluates; read-only for other checks of the same policy."""
+        return self._engine
+
     def _normalize_tool_name(self, tool_name: str) -> str:
         """Normalize tool name using aliases.
 
