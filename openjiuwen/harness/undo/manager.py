@@ -98,6 +98,7 @@ from openjiuwen.harness.undo.objects import ObjectStore
 from openjiuwen.harness.undo.processes import process_start_time, stop_process_group
 from openjiuwen.harness.undo.rail import UndoRail
 from openjiuwen.harness.undo.store import UndoStore
+from openjiuwen.harness.undo.tool import UndoConfirmRail
 from openjiuwen.harness.undo.workspace import (
     DEFAULT_BUILD_OUTPUT_DIRS,
     DEFAULT_DEPENDENCY_DIRS,
@@ -174,6 +175,8 @@ class UndoManager:
         declarations: Side-effect declarations of the host's tools, by tool name.
         outward_commands: Programs whose shell calls cannot be undone.
         on_event: Called with every :class:`UndoEvent`.
+        model_tool: Give the model ``list_undo_operations`` and ``undo_operations``.
+            Every model undo waits for a person through the rail from :meth:`rails`.
     """
 
     def __init__(
@@ -189,6 +192,7 @@ class UndoManager:
         declarations: dict[str, EffectDeclaration] | None = None,
         outward_commands: frozenset[str] = DEFAULT_OUTWARD_COMMANDS,
         on_event: EventListener | None = None,
+        model_tool: bool = True,
     ):
         self._storage_dir = Path(storage_dir).expanduser().resolve() if storage_dir else DEFAULT_STORAGE_DIR
         self._kv_store = kv_store
@@ -200,7 +204,9 @@ class UndoManager:
         self._use_clones = use_clones
         self._declarations = DeclarationTable(declarations, frozenset(outward_commands))
         self._on_event = on_event
+        self._model_tool = model_tool
         self._rail = UndoRail(self)
+        self._confirm_rail = UndoConfirmRail(self)
         self._workspace: WorkspaceSnapshot | None = None
         self._outside_objects: ObjectStore | None = None
         self._workspace_key = ""
@@ -226,9 +232,17 @@ class UndoManager:
         """The directory named at construction to scan instead of the agent's workspace."""
         return self._workspace_root
 
+    @property
+    def model_tool(self) -> bool:
+        return self._model_tool
+
     def rail(self) -> UndoRail:
-        """The rail to register on the DeepAgent this manager serves."""
+        """The recording rail; register it, and :meth:`rails` when the model may ask for undo."""
         return self._rail
+
+    def rails(self) -> list:
+        """Every rail to register on the DeepAgent: recording, and confirmation of the model's undo."""
+        return [self._rail, self._confirm_rail] if self._model_tool else [self._rail]
 
     def check_workspace(self, workspace_root: str | Path) -> None:
         """Refuse storage inside the workspace, where the agent's tools could rewrite it."""

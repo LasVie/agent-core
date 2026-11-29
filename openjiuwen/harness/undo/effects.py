@@ -87,10 +87,11 @@ _READS = (
 )
 _PLANS = ("todo_create", "todo_list", "todo_get", "todo_modify", "enter_plan_mode", "exit_plan_mode", "switch_mode")
 _MEMORY_WRITES = ("write_memory", "edit_memory", "coding_memory_write", "coding_memory_edit")
+_UNDO_TOOLS = ("list_undo_operations", "undo_operations")
 
-UNTRACKED_TOOLS = frozenset({*_READS, *_PLANS, *_MEMORY_WRITES})
-"""Tools whose calls are not scanned or listed: they read, plan in the session state, or write memory,
-which is kept on purpose and whose directories stay out of the scans."""
+UNTRACKED_TOOLS = frozenset({*_READS, *_PLANS, *_MEMORY_WRITES, *_UNDO_TOOLS})
+"""Tools whose calls are not scanned or listed: they read, plan in the session state, write memory,
+which is kept on purpose and whose directories stay out of the scans, or undo, which records itself."""
 
 BUILTIN_DECLARATIONS: dict[str, EffectDeclaration] = {
     # Workspace files: the scans around the call find the changes.

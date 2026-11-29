@@ -56,6 +56,7 @@ class UndoRail(DeepAgentRail):
         super().__init__()
         self._manager = manager
         self._deep_agent: "DeepAgent | None" = None
+        self._tools: list = []
 
     def callback_priority(self, event: AgentCallbackEvent) -> int:
         if event == AgentCallbackEvent.BEFORE_INVOKE:
@@ -71,9 +72,20 @@ class UndoRail(DeepAgentRail):
 
     def init(self, agent) -> None:
         self._deep_agent = agent
+        if self._manager.model_tool and not self._tools:
+            from openjiuwen.harness.undo.tool import ListUndoOperationsTool, UndoOperationsTool
+
+            language = getattr(getattr(agent, "system_prompt_builder", None), "language", "cn")
+            self._tools = [ListUndoOperationsTool(self._manager, language), UndoOperationsTool(self._manager, language)]
+            for tool in self._tools:
+                agent.ability_manager.add_ability(tool.card, tool)
         self._manager.prepare_agent(agent)
 
     def uninit(self, agent) -> None:
+        for tool in self._tools:
+            if agent.ability_manager.get(tool.card.name) is tool.card:  # Not someone else's tool of that name.
+                agent.ability_manager.remove_ability(tool.card.name)
+        self._tools = []
         if self._deep_agent is agent:
             self._deep_agent = None
 
