@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>工具撤销测试</title>
+<style>
+  :root { --bg:#f6f7f9; --panel:#fff; --line:#e3e6eb; --text:#1d2430; --muted:#6b7380; --accent:#2f6fde;
+          --warn:#b26b00; --danger:#c23b3b; --ok:#2e8540; --grey:#9aa1ab; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.55 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color:var(--text); background:var(--bg); }
+  header { padding:10px 16px; border-bottom:1px solid var(--line); background:var(--panel); display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  header b { font-size:15px; }
+  header .meta { color:var(--muted); font-size:12px; }
+  main { display:grid; grid-template-columns: minmax(0,1.1fr) minmax(0,1fr); gap:12px; padding:12px; height:calc(100vh - 52px); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; height:auto; } }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:8px; display:flex; flex-direction:column; min-height:0; }
+  section h2 { margin:0; padding:10px 12px; font-size:14px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .scroll { overflow:auto; padding:10px 12px; flex:1; min-height:200px; }
+  .msg { margin:0 0 10px; padding:8px 10px; border-radius:8px; white-space:pre-wrap; word-break:break-word; }
+  .msg.user { background:#eaf1fd; margin-left:15%; }
+  .msg.agent { background:#f2f3f5; margin-right:15%; }
+  .msg.system { background:#fff6e5; color:var(--warn); font-size:13px; }
+  form.composer { display:flex; gap:8px; padding:10px 12px; border-top:1px solid var(--line); }
+  textarea { flex:1; resize:vertical; min-height:44px; max-height:200px; padding:8px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  button { font:inherit; padding:6px 12px; border-radius:6px; border:1px solid var(--line); background:#fff; cursor:pointer; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button.danger { background:var(--danger); color:#fff; border-color:var(--danger); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .round { border:1px solid var(--line); border-radius:6px; margin-bottom:10px; }
+  .round-head { padding:6px 10px; background:#fafbfc; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:8px; align-items:center; }
+  .round-head .q { color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .op { padding:6px 10px; border-top:1px solid var(--line); display:flex; gap:8px; align-items:flex-start; }
+  .op:first-of-type { border-top:0; }
+  .op.greyed { color:var(--grey); }
+  .op .body { min-width:0; flex:1; }
+  .op code { background:#f2f3f5; padding:1px 5px; border-radius:4px; word-break:break-all; }
+  .op .line { font-size:12px; color:var(--muted); }
+  .tag { display:inline-block; font-size:11px; padding:0 6px; border-radius:10px; border:1px solid currentColor; margin-left:4px; }
+  .tag.undone { color:var(--ok); } .tag.no { color:var(--grey); } .tag.undo { color:var(--accent); }
+  .files { font-family: ui-monospace, Menlo, monospace; font-size:12px; white-space:pre; }
+  .tabs button { border:0; background:none; padding:2px 6px; color:var(--muted); }
+  .tabs button.on { color:var(--text); font-weight:600; border-bottom:2px solid var(--accent); border-radius:0; }
+  dialog { border:1px solid var(--line); border-radius:10px; padding:0; width:min(720px, calc(100vw - 32px)); max-height:calc(100vh - 32px); }
+  dialog .d-head { padding:14px 16px 6px; } dialog .d-head h3 { margin:0; font-size:16px; }
+  dialog .d-body { padding:6px 16px 12px; overflow:auto; max-height:60vh; }
+  dialog .d-foot { padding:10px 16px 14px; border-top:1px solid var(--line); display:flex; justify-content:flex-end; gap:8px; }
+  .plan-op { margin:10px 0; } .plan-op h4 { margin:0 0 4px; font-size:13px; }
+  .plan-op label { display:block; font-size:13px; padding:1px 0; }
+  .warn { color:var(--warn); } .err { color:var(--danger); } .muted { color:var(--muted); }
+  .outcome-undone { color:var(--ok); } .outcome-failed { color:var(--danger); } .outcome-kept, .outcome-cancelled, .outcome-skipped { color:var(--warn); }
+</style>
+</head>
+<body>
+<header>
+  <b>工具撤销测试</b>
+  <span class="meta" id="meta">连接中…</span>
+  <button id="new-session" title="开新会话；旧会话的记录保留">新会话</button>
+</header>
+<main>
+  <section>
+    <h2>对话</h2>
+    <div class="scroll" id="chat"></div>
+    <form class="composer" id="composer">
+      <textarea id="input" placeholder="例如：在当前目录创建 hello.txt 写入 hello；然后用 pip 在 .venv 里装 requests" ></textarea>
+      <button class="primary" id="send">发送</button>
+    </form>
+  </section>
+  <section>
+    <h2>
+      <span class="tabs"><button id="tab-undo" class="on">撤销清单</button><button id="tab-files">工作区文件</button></span>
+      <span><button id="undo-selected" class="danger" disabled>撤销所选</button> <button id="refresh">刷新</button></span>
+    </h2>
+    <div class="scroll" id="side"></div>
+  </section>
+</main>
+
+<dialog id="dialog">
+  <div class="d-head"><h3 id="d-title"></h3><div class="muted" id="d-sub"></div></div>
+  <div class="d-body" id="d-body"></div>
+  <div class="d-foot" id="d-foot"></div>
+</dialog>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null, tab = "undo", busy = false;
+const selected = new Set();
+
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const ACTION = { stop:"停止进程", command:"执行命令", remove_env:"删除环境", restore_env:"恢复依赖", write:"写回", delete:"删除", external:"写回外部路径" };
+const OUTCOME = { undone:"已完成", failed:"失败", kept:"保留（之后被改过）", cancelled:"已取消", skipped:"跳过（同一对象的撤销失败）" };
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+  const data = await res.json();
+  if (data.rounds) { state = data; render(); }
+  return { ok: res.ok, data };
+}
+
+function say(kind, text) {
+  const div = document.createElement("div");
+  div.className = "msg " + kind; div.textContent = text;
+  $("chat").appendChild(div); $("chat").scrollTop = $("chat").scrollHeight;
+}
+
+function setBusy(value) {
+  busy = value; $("send").disabled = value; $("send").textContent = value ? "运行中…" : "发送";
+  renderSide();
+}
+
+function render() {
+  $("meta").textContent = `会话 ${state.session_id} · 工作区 ${state.workspace} · 模型 ${state.model}`;
+  renderSide();
+}
+
+function renderSide() {
+  if (!state) return;
+  $("tab-undo").classList.toggle("on", tab === "undo"); $("tab-files").classList.toggle("on", tab === "files");
+  $("undo-selected").style.visibility = tab === "undo" ? "visible" : "hidden";
+  if (tab === "files") { $("side").innerHTML = `<div class="files">${esc(state.files.join("\n") || "（空）")}</div>`; return; }
+  for (const id of [...selected]) {
+    const op = state.rounds.flatMap(r => r.operations).find(o => o.op_id === id);
+    if (!op || !op.undoable) selected.delete(id);
+  }
+  $("undo-selected").disabled = busy || selected.size === 0;
+  if (!state.rounds.length) { $("side").innerHTML = `<p class="muted">还没有操作。发一条消息，一轮结束后这里会列出这一轮每次工具调用改了什么。</p>`; return; }
+  $("side").innerHTML = state.rounds.map(r => {
+    const undoable = r.operations.filter(o => o.undoable).map(o => o.op_id);
+    const ops = r.operations.map(o => {
+      const what = o.undo_of.length ? `撤销 ${o.undo_of.map(n => "#" + n).join("、")}` : `<code>${esc(o.args_summary)}</code>`;
+      let tags = "";
+      if (o.undone_by) tags += `<span class="tag undone">已被 #${o.undone_by} 撤销</span>`;
+      else if (!o.undoable) tags += `<span class="tag no">不可撤销</span>`;
+      if (o.undo_of.length) tags += `<span class="tag undo">${o.initiator === "model" ? "模型发起" : "人发起"}</span>`;
+      const lines = [];
+      if (o.files.length) lines.push(`改动：${esc(o.files.slice(0, 8).join("、"))}${o.files.length > 8 ? ` 等 ${o.files.length} 个` : ""}`);
+      if (o.undoable && o.undo.length) lines.push(`撤销：${esc(o.undo.join("；"))}`);
+      if (!o.undoable && o.reason && !o.undone_by) lines.push(`原因：${esc(o.reason)}`);
+      return `<div class="op ${o.undoable ? "" : "greyed"}">
+        <input type="checkbox" data-op="${o.op_id}" ${o.undoable && !busy ? "" : "disabled"} ${selected.has(o.op_id) ? "checked" : ""}>
+        <div class="body"><div>#${o.op_id} ${esc(o.tool_name)}：${what} ${tags}</div>${lines.map(l => `<div class="line">${l}</div>`).join("")}</div></div>`;
+    }).join("") || `<div class="op muted">这一轮没有改动。</div>`;
+    return `<div class="round"><div class="round-head"><span class="q">第 ${r.round} 轮 · ${esc(r.query)}</span>
+      <button data-round="${r.round}" ${undoable.length && !busy ? "" : "disabled"}>撤销本轮全部</button></div>${ops}</div>`;
+  }).join("");
+  document.querySelectorAll("[data-op]").forEach(box => box.onchange = () => {
+    const id = Number(box.dataset.op); box.checked ? selected.add(id) : selected.delete(id); $("undo-selected").disabled = selected.size === 0;
+  });
+  document.querySelectorAll("[data-round]").forEach(btn => btn.onclick = () => {
+    const round = state.rounds.find(r => r.round === Number(btn.dataset.round));
+    planUndo(round.operations.filter(o => o.undoable).map(o => o.op_id));
+  });
+}
+
+function planBody(plan) {
+  let html = plan.reason ? `<p>模型给的理由：${esc(plan.reason)}</p>` : "";
+  for (const op of plan.operations) {
+    html += `<div class="plan-op"><h4>#${op.op_id} ${esc(op.tool_name)}：<code>${esc(op.args_summary)}</code>${op.pulled_in ? ' <span class="warn">（连带：它之后改了相同的东西）</span>' : ""}</h4>`;
+    for (const a of op.actions) {
+      const changed = plan.changed_after.includes(a.target);
+      if (a.kind === "command") {
+        html += `<label><input type="checkbox" data-cmd="${a.action_id}" checked> ${ACTION[a.kind]} <code>${esc(a.target)}</code> <span class="muted">${esc(a.detail)}</span></label>`;
+      } else if (changed) {
+        html += `<label class="warn"><input type="checkbox" data-include="${esc(a.target)}"> ${ACTION[a.kind]} <code>${esc(a.target)}</code> —— 你之后改过它，勾上才会覆盖</label>`;
+      } else {
+        html += `<label>· ${ACTION[a.kind]} <code>${esc(a.target)}</code></label>`;
+      }
+    }
+    for (const b of op.blockers) html += `<label class="err">✕ 撤不了：${esc(b)}</label>`;
+    html += `</div>`;
+  }
+  return html;
+}
+
+function choices() {
+  return {
+    include_changed: [...document.querySelectorAll("[data-include]:checked")].map(b => b.dataset.include),
+    cancelled_actions: [...document.querySelectorAll("[data-cmd]")].filter(b => !b.checked).map(b => b.dataset.cmd),
+  };
+}
+
+function openDialog(title, sub, body, buttons) {
+  $("d-title").textContent = title; $("d-sub").textContent = sub; $("d-body").innerHTML = body; $("d-foot").innerHTML = "";
+  for (const [label, cls, handler] of buttons) {
+    const b = document.createElement("button"); b.textContent = label; if (cls) b.className = cls;
+    b.onclick = async () => { b.disabled = true; await handler(); };
+    $("d-foot").appendChild(b);
+  }
+  if (!$("dialog").open) $("dialog").showModal();
+}
+
+function showResult(result) {
+  const rows = result.operations.map(op => `<div class="plan-op"><h4>#${op.op_id} ${esc(op.tool_name)}：${op.undone ? '<span class="outcome-undone">已撤销</span>' : '<span class="outcome-failed">未完全撤销</span>'}</h4>` +
+    op.actions.map(a => `<label class="outcome-${a.outcome}">${ACTION[a.kind]} <code>${esc(a.target)}</code>：${OUTCOME[a.outcome] || a.outcome}${a.message ? "（" + esc(a.message) + "）" : ""}</label>`).join("") + `</div>`).join("");
+  openDialog(result.status === "completed" ? "撤销完成" : "部分完成", "下一轮开始时，模型会收到下面这段说明",
+    rows + `<pre class="msg system">${esc(result.note)}</pre>`, [["关闭", "primary", async () => $("dialog").close()]]);
+}
+
+async function planUndo(opIds) {
+  const { ok, data } = await api("/api/plan", { op_ids: opIds });
+  if (!ok) { openDialog("无法撤销", "", `<p class="err">${esc(data.error)}</p>`, [["关闭", "", async () => $("dialog").close()]]); return; }
+  const plan = data.plan;
+  openDialog(`撤销 ${plan.operations.length} 项操作`, "从新到旧执行；取消勾选的命令不执行", planBody(plan), [
+    ["取消", "", async () => { await api("/api/decline", { plan_id: plan.plan_id }); $("dialog").close(); }],
+    ["确认撤销", "danger", async () => {
+      const { ok, data } = await api("/api/apply", { plan_id: plan.plan_id, ...choices() });
+      selected.clear();
+      if (!ok) { openDialog("没有执行", "", `<p class="err">${esc(data.error)}</p>`, [["关闭", "", async () => $("dialog").close()]]); return; }
+      showResult(data.result); renderSide();
+    }],
+  ]);
+}
+
+function handleReply(data) {
+  if (data.result_type === "answer") { say("agent", data.output || "（没有回复）"); return; }
+  if (data.result_type === "interrupt") {
+    const p = data.pending[0];
+    if (p.plan) {
+      openDialog("模型请求撤销", "你同意后才会执行", planBody(p.plan), [
+        ["拒绝", "", async () => { $("dialog").close(); await answer(p.call_id, { approved: false, feedback: "用户拒绝" }); }],
+        ["同意撤销", "danger", async () => { const c = choices(); $("dialog").close(); await answer(p.call_id, { approved: true, ...c }); }],
+      ]);
+    } else {
+      openDialog("需要确认", p.kind, `<pre>${esc(p.message)}</pre>`, [
+        ["拒绝", "", async () => { $("dialog").close(); await answer(p.call_id, { approved: false }); }],
+        ["同意", "primary", async () => { $("dialog").close(); await answer(p.call_id, { approved: true }); }],
+      ]);
+    }
+    return;
+  }
+  if (data.result_type === "error") { say("system", "出错：" + (data.output || "")); return; }
+  say("system", `结果：${data.result_type} ${data.output || ""}`);
+}
+
+async function answer(callId, body) {
+  setBusy(true);
+  try { const { data } = await api("/api/answer", { call_id: callId, ...body }); handleReply(data); }
+  catch (e) { say("system", "出错：" + e); }
+  finally { setBusy(false); }
+}
+
+$("composer").onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $("input").value.trim();
+  if (!text || busy) return;
+  $("input").value = ""; say("user", text); setBusy(true);
+  try { const { data } = await api("/api/chat", { message: text }); handleReply(data); }
+  catch (e) { say("system", "出错：" + e); }
+  finally { setBusy(false); }
+};
+$("input").onkeydown = (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) $("composer").requestSubmit(); };
+$("undo-selected").onclick = () => planUndo([...selected]);
+$("refresh").onclick = () => api("/api/state");
+$("tab-undo").onclick = () => { tab = "undo"; renderSide(); };
+$("tab-files").onclick = () => { tab = "files"; renderSide(); };
+$("new-session").onclick = async () => { await api("/api/new_session", {}); $("chat").innerHTML = ""; selected.clear(); say("system", "已开新会话。旧会话的记录保留，但它不再占用这个目录。"); };
+api("/api/state");
+</script>
+</body>
+</html>

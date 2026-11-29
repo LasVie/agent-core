@@ -1,0 +1,216 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""A small web page to try tool undo with a real model.
+
+One DeepAgent works in a directory of your choice. After every round the page
+lists what each tool call changed and how undoing it works; pick operations,
+read the plan and confirm. When the model asks for an undo itself, the page
+shows the plan and waits for your answer.
+
+    .venv/bin/python examples/tool_undo_web/app.py --workspace ~/undo-demo \
+        --llm-config path/to/llm.yaml [--model NAME] [--port 8765]
+
+``--llm-config`` takes ``endpoints: [{provider, api_base, api_key, models: [...]}]``;
+without it the model comes from ``OPENJIUWEN_API_BASE``, ``OPENJIUWEN_API_KEY``
+and ``OPENJIUWEN_MODEL``. The agent's shell runs without an allowlist in the
+workspace: use a directory you can afford to lose.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import uuid
+from pathlib import Path
+from typing import Any
+
+import yaml
+from aiohttp import web
+
+from openjiuwen.core.foundation.llm.model import Model
+from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.runner import Runner
+from openjiuwen.core.session import InteractiveInput
+from openjiuwen.core.single_agent.schema.agent_card import AgentCard
+from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperationCard
+from openjiuwen.harness.factory import create_deep_agent
+from openjiuwen.harness.rails import SysOperationRail
+from openjiuwen.harness.undo import UndoApproval, UndoManager
+
+HERE = Path(__file__).resolve().parent
+SYSTEM_PROMPT = (
+    "You are a coding agent working in the current directory. Use the shell and file tools to do what the user "
+    "asks. Every operation you run can be undone by the user; you can read the undo list with "
+    "list_undo_operations and ask for an undo with undo_operations, which the user confirms."
+)
+_MAX_FILES = 300
+
+
+def _model(args: argparse.Namespace) -> Model:
+    if args.llm_config:
+        endpoint = yaml.safe_load(Path(args.llm_config).expanduser().read_text())["endpoints"][0]
+        api_base, api_key, provider = endpoint["api_base"], endpoint["api_key"], endpoint.get("provider", "OpenAI")
+        name = args.model or (endpoint.get("models") or [None])[0]
+    else:
+        api_base, api_key, provider = os.environ["OPENJIUWEN_API_BASE"], os.environ["OPENJIUWEN_API_KEY"], "OpenAI"
+        name = args.model or os.environ["OPENJIUWEN_MODEL"]
+    return Model(
+        model_client_config=ModelClientConfig(client_provider=provider, api_key=api_key, api_base=api_base),
+        model_config=ModelRequestConfig(model=name),
+    )
+
+
+class Demo:
+    def __init__(self, args: argparse.Namespace):
+        self.workspace = Path(args.workspace).expanduser().resolve()
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        self.model = _model(args)
+        self.model_name = self.model.model_config.model_name
+        storage = Path(args.storage).expanduser()
+        self.agent_data = storage / "agent-data"
+        self.undo = UndoManager(storage_dir=storage / "records", workspace_root=self.workspace)
+        self.session_id = f"web_{uuid.uuid4().hex[:8]}"
+        self.lock = asyncio.Lock()
+        self.agent = None
+
+    def build(self) -> None:
+        card = SysOperationCard(
+            id=f"undo_demo_{uuid.uuid4().hex[:8]}", mode=OperationMode.LOCAL,
+            work_config=LocalWorkConfig(work_dir=str(self.workspace), shell_allowlist=None),
+        )
+        Runner.resource_mgr.add_sys_operation(card)
+        # The agent's own files (identity, memory, todo) live apart from the directory it works in.
+        self.agent = create_deep_agent(
+            model=self.model, card=AgentCard(id=f"undo_demo_{uuid.uuid4().hex[:8]}", name="UndoDemo"),
+            workspace=str(self.agent_data), sys_operation=Runner.resource_mgr.get_sys_operation(card.id),
+            rails=[SysOperationRail(), *self.undo.rails()], enable_task_loop=False, max_iterations=30,
+            system_prompt=SYSTEM_PROMPT, language="cn", cwd=str(self.workspace), restrict_to_work_dir=False,
+        )
+
+    async def state(self) -> dict[str, Any]:
+        rounds = await self.undo.list_rounds(self.session_id)
+        return {
+            "session_id": self.session_id, "workspace": str(self.workspace), "model": self.model_name,
+            "rounds": [r.model_dump(mode="json") for r in rounds], "files": self.files(),
+        }
+
+    def files(self) -> list[str]:
+        found = []
+        for path in sorted(self.workspace.rglob("*")):
+            rel = path.relative_to(self.workspace)
+            if any(part in ("node_modules", ".venv", ".git") for part in rel.parts):
+                continue
+            found.append(rel.as_posix() + ("/" if path.is_dir() else ""))
+            if len(found) >= _MAX_FILES:
+                found.append("…")
+                break
+        return found
+
+    async def run(self, query: Any) -> dict[str, Any]:
+        try:
+            result = await Runner.run_agent(agent=self.agent,
+                                            inputs={"query": query, "conversation_id": self.session_id})
+        except Exception as exc:  # A model or network failure is shown in the chat, not as a broken page.
+            return {"result_type": "error", "output": f"{type(exc).__name__}: {exc}"[:1000], **await self.state()}
+        reply: dict[str, Any] = {"result_type": result.get("result_type"), "output": result.get("output")}
+        if result.get("result_type") == "interrupt":
+            reply["pending"] = [{
+                "call_id": item.payload.id,
+                "kind": str(getattr(item.payload.value, "interrupt_kind", "")),
+                "message": getattr(item.payload.value, "message", ""),
+                "plan": (getattr(item.payload.value, "metadata", None) or {}).get("undo_plan"),
+            } for item in result.get("state", [])]
+        return {**reply, **await self.state()}
+
+
+async def index(_request: web.Request) -> web.FileResponse:
+    return web.FileResponse(HERE / "index.html")
+
+
+def routes(demo: Demo) -> list[web.RouteDef]:
+    async def get_state(_request):
+        return web.json_response(await demo.state())
+
+    async def chat(request):
+        body = await request.json()
+        async with demo.lock:
+            return web.json_response(await demo.run(str(body.get("message") or "")))
+
+    async def answer(request):
+        body = await request.json()
+        interactive = InteractiveInput()
+        interactive.update(body["call_id"], {
+            "approved": bool(body.get("approved")), "feedback": str(body.get("feedback") or ""),
+            "include_changed": body.get("include_changed") or [], "cancelled_actions": body.get("cancelled_actions") or [],
+        })
+        async with demo.lock:
+            return web.json_response(await demo.run(interactive))
+
+    async def plan(request):
+        body = await request.json()
+        try:
+            planned = await demo.undo.plan_undo(demo.session_id, [int(n) for n in body.get("op_ids") or []])
+        except Exception as exc:  # Shown to the person as is.
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"plan": planned.model_dump(mode="json")})
+
+    async def apply(request):
+        body = await request.json()
+        try:
+            result = await demo.undo.apply_undo(UndoApproval(
+                plan_id=body["plan_id"], include_changed=body.get("include_changed") or [],
+                cancelled_actions=body.get("cancelled_actions") or [],
+            ))
+        except Exception as exc:  # Shown to the person as is.
+            return web.json_response({"error": str(exc), **await demo.state()}, status=400)
+        return web.json_response({"result": result.model_dump(mode="json"), **await demo.state()})
+
+    async def decline(request):
+        body = await request.json()
+        try:
+            await demo.undo.decline_undo(body["plan_id"])
+        except Exception:  # Already applied or declined: nothing to do.
+            pass
+        return web.json_response(await demo.state())
+
+    async def new_session(_request):
+        async with demo.lock:
+            demo.undo.release_session(demo.session_id)
+            demo.session_id = f"web_{uuid.uuid4().hex[:8]}"
+        return web.json_response(await demo.state())
+
+    return [
+        web.get("/", index), web.get("/api/state", get_state), web.post("/api/chat", chat),
+        web.post("/api/answer", answer), web.post("/api/plan", plan), web.post("/api/apply", apply),
+        web.post("/api/decline", decline), web.post("/api/new_session", new_session),
+    ]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Try tool undo in a web page.")
+    parser.add_argument("--workspace", required=True, help="Directory the agent works in.")
+    parser.add_argument("--llm-config", help="YAML with endpoints: [{provider, api_base, api_key, models}].")
+    parser.add_argument("--model", help="Model name; defaults to the first one in the config.")
+    parser.add_argument("--storage", default="~/.openjiuwen/undo-demo", help="Where undo keeps its records.")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    demo = Demo(args)
+
+    async def start(_app):
+        await Runner.start()
+        demo.build()
+
+    async def stop(_app):
+        await Runner.stop()
+
+    app = web.Application()
+    app.add_routes(routes(demo))
+    app.on_startup.append(start)
+    app.on_cleanup.append(stop)
+    print(f"Undo demo: http://{args.host}:{args.port}  workspace={demo.workspace}  model={demo.model_name}")
+    web.run_app(app, host=args.host, port=args.port, print=None)
+
+
+if __name__ == "__main__":
+    main()
