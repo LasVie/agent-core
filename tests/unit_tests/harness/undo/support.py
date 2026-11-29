@@ -45,7 +45,7 @@ def agent(ws: Path, undo: UndoManager, tools=(), rails=()):
     return create_deep_agent(
         model=fake_model(), card=AgentCard(id=f"undo_{uuid.uuid4().hex[:8]}", name="UndoTest"),
         workspace=str(ws), sys_operation=Runner.resource_mgr.get_sys_operation(card.id),
-        rails=[SysOperationRail(), undo.rail(), *rails], tools=list(tools),
+        rails=[SysOperationRail(), *undo.rails(), *rails], tools=list(tools),
         enable_task_loop=False, max_iterations=10, system_prompt="Follow the scripted model.",
     )
 
