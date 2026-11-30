@@ -99,6 +99,7 @@ files:
 | `list_undo_operations` | `rounds`（可选，缺省 5） | 最近几轮的操作：`#n 工具: 摘要 — undoable: … / cannot be undone: … / undone by #m` |
 | `undo_operations` | `op_ids`（必填）、`reason`（必填） | 经确认后执行，返回撤销说明；未经确认的调用返回错误 |
 
+两个工具的卡片显式声明 `exposure=ToolExposure.DIRECT`：开启渐进式工具加载（`progressive_tool_enabled`）时也直接给模型，不藏在 `tool_search` 后面。
 两个工具都在 `UNTRACKED_TOOLS` 中：列清单不是操作，撤销由 `apply_undo` 自己记录。人的答复为 `ConfirmPayload`；dict 答复还可带
 `include_changed`、`cancelled_actions`（同 `UndoApproval`）。
 
