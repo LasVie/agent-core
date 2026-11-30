@@ -1,6 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Workspace files: what each call changed, undo, take-along, later edits, redo, restarts (V-01–V-06, V-09, V-12, V-16).
+"""Workspace files: what each call changed, undo, take-along, later edits, final undos, restarts (V-01–V-06, V-09, V-12, V-16).
 
 The example of the design: round 3 "make the report" runs ``gen.py``, which
 creates report.md and changes data/a.csv; hello.txt is changed in two rounds.
@@ -168,7 +168,7 @@ async def test_a_second_session_in_the_same_workspace_runs_without_undo(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_an_undo_can_be_undone_again(tmp_path, runner):
+async def test_an_undo_is_final(tmp_path, runner):
     ws = _workspace(tmp_path)
     um = manager(tmp_path)
     with scripted(model(bash(GEN, "c1"))):
@@ -176,11 +176,30 @@ async def test_an_undo_can_be_undone_again(tmp_path, runner):
     await undo(um, [1])
     assert not (ws / "report.md").exists()
 
-    _, result = await undo(um, [2])  # #2 is the undo of #1.
-    assert result.status == UndoStatus.COMPLETED
-    assert (ws / "report.md").read_text() == "report" and (ws / "data/a.csv").read_text() == "B"
     listed = {op.op_id: op for round_view in await um.list_rounds("s1") for op in round_view.operations}
-    assert listed[1].undone_by == 2 and listed[2].undone_by == 3 and listed[3].undo_of == [2]
+    assert listed[1].undone_by == 2 and listed[2].undo_of == [1]
+    assert sorted(listed[2].files) == ["data/a.csv", "report.md"], "the list shows what the undo put back"
+    assert not listed[2].undoable and "an undo cannot be undone" in listed[2].reason
+    with pytest.raises(BaseError, match="an undo cannot be undone"):
+        await um.plan_undo("s1", [2])
+    assert not (ws / "report.md").exists() and (ws / "data/a.csv").read_text() == "A"
+
+
+@pytest.mark.asyncio
+async def test_an_earlier_operation_is_undone_without_taking_a_later_undo_along(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    with scripted(model()) as llm:
+        rounds_of(llm, [bash("printf 1 > hello.txt", "c1")], [bash("printf 2 > hello.txt", "c2")])
+        await run(agent(ws, um), "first", "s1")
+        await run(agent(ws, um), "second", "s1")
+    await undo(um, [2])  # #3 puts back what #1 left.
+    assert (ws / "hello.txt").read_text() == "1"
+
+    plan, result = await undo(um, [1])
+    assert [op.op_id for op in plan.operations] == [1], "the undo #3 is neither taken along nor run backwards"
+    assert plan.changed_after == [] and result.status == UndoStatus.COMPLETED
+    assert (ws / "hello.txt").read_text() == "hello"
 
 
 @pytest.mark.asyncio

@@ -88,7 +88,7 @@ def _venv(ws: Path, packages: dict[str, str]) -> Path:
 
 
 @pytest.mark.asyncio
-async def test_a_reverse_command_runs_and_its_undo_cannot_be_redone(tmp_path, runner):
+async def test_a_reverse_command_runs_when_its_call_is_undone(tmp_path, runner):
     ws, outside = tmp_path / "ws", tmp_path / "outside"
     ws.mkdir()
     cache = outside / "cache"
@@ -101,8 +101,6 @@ async def test_a_reverse_command_runs_and_its_undo_cannot_be_redone(tmp_path, ru
 
     _, result = await undo(um, [1])
     assert result.status == UndoStatus.COMPLETED and not cache.exists()
-    redo = next(op for op in (await um.list_rounds("s1"))[0].operations if op.op_id == 2)
-    assert not redo.undoable and "no reverse" in redo.reason
 
 
 @pytest.mark.asyncio
@@ -196,7 +194,7 @@ async def test_a_background_process_is_stopped(tmp_path, runner):
 
 
 @pytest.mark.asyncio
-async def test_a_package_install_in_the_workspace_environment_is_undone_and_redone(tmp_path, runner):
+async def test_a_package_install_in_the_workspace_environment_is_undone(tmp_path, runner):
     ws = tmp_path / "ws"
     ws.mkdir()
     _venv(ws, {"foo": "1.0"})
@@ -209,8 +207,6 @@ async def test_a_package_install_in_the_workspace_environment_is_undone_and_redo
 
     _, result = await undo(um, [1])
     assert result.status == UndoStatus.COMPLETED and list_packages(ws / ".venv") == {"foo": "1.0"}
-    _, result = await undo(um, [2])
-    assert result.status == UndoStatus.COMPLETED and list_packages(ws / ".venv") == {"bar": "2.0", "foo": "1.1"}
 
 
 @pytest.mark.asyncio
@@ -229,7 +225,7 @@ async def test_an_environment_the_call_created_is_deleted(tmp_path, runner):
 
 
 @pytest.mark.asyncio
-async def test_a_global_install_is_undone_and_redone(tmp_path, runner, monkeypatch):
+async def test_a_global_install_is_undone(tmp_path, runner, monkeypatch):
     ws, global_dir, bin_dir = tmp_path / "ws", tmp_path / "global", tmp_path / "bin"
     ws.mkdir()
     global_dir.mkdir()
@@ -247,5 +243,3 @@ async def test_a_global_install_is_undone_and_redone(tmp_path, runner, monkeypat
     _, result = await undo(um, [1])
     assert result.status == UndoStatus.COMPLETED
     assert not (global_dir / "cowsay").exists() and (global_dir / "typescript").read_text().strip() == "5.0.0"
-    _, result = await undo(um, [2])
-    assert result.status == UndoStatus.COMPLETED and (global_dir / "cowsay").read_text().strip() == "1.6.0"
