@@ -16,7 +16,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, Optional
 
 from openjiuwen.core.foundation.llm.schema.tool_call import ToolCall
-from openjiuwen.core.foundation.tool import Tool, ToolCard
+from openjiuwen.core.foundation.tool import Tool, ToolCard, ToolExposure
 from openjiuwen.core.single_agent.interrupt.response import InterruptRequest
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext
 from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmInterruptRail, ConfirmPayload
@@ -96,6 +96,7 @@ class ListUndoOperationsTool(Tool):
         texts = _TEXTS["en" if language == "en" else "cn"]
         super().__init__(ToolCard(
             id=f"{LIST_TOOL}_{uuid.uuid4().hex[:8]}", name=LIST_TOOL, description=texts[LIST_TOOL],
+            exposure=ToolExposure.DIRECT,  # Shown even when other tools wait behind tool_search.
             input_params={"type": "object", "properties": {
                 "rounds": {"type": "integer", "description": texts["rounds"]},
             }},
@@ -119,6 +120,7 @@ class UndoOperationsTool(Tool):
         self._texts = _TEXTS["en" if language == "en" else "cn"]
         super().__init__(ToolCard(
             id=f"{UNDO_TOOL}_{uuid.uuid4().hex[:8]}", name=UNDO_TOOL, description=self._texts[UNDO_TOOL],
+            exposure=ToolExposure.DIRECT,
             input_params={"type": "object", "properties": {
                 "op_ids": {"type": "array", "items": {"type": "integer"}, "description": self._texts["op_ids"]},
                 "reason": {"type": "string", "description": self._texts["reason"]},
