@@ -41,6 +41,8 @@ _TEXTS = {
         "op_ids": "要撤销的操作编号，例如 [7, 8]。",
         "reason": "为什么要撤销，会展示给用户。",
         "missing": "这次撤销没有经过用户确认，没有执行。",
+        "approve": ("同意撤销", "按这张撤销单执行一次"),
+        "reject": ("拒绝", "不撤销，并告诉模型"),
     },
     "en": {
         LIST_TOOL: "List the operations of recent rounds that can be undone, with their numbers (#n). "
@@ -52,6 +54,8 @@ _TEXTS = {
         "op_ids": "Numbers of the operations to undo, for example [7, 8].",
         "reason": "Why to undo them; shown to the user.",
         "missing": "This undo was not confirmed by the user, so it did not run.",
+        "approve": ("Undo", "Run this undo plan once"),
+        "reject": ("Reject", "Do not undo; the model is told"),
     },
 }
 
@@ -158,6 +162,14 @@ class UndoConfirmRail(ConfirmInterruptRail):
         self._plans: dict[str, str] = {}
         """Plan shown for each paused call, by tool call id."""
 
+    def _options(self) -> list[dict[str, str]]:
+        """Approve once or reject: a host must not offer to remember the answer, every undo is asked."""
+        agent = self._manager.rail().deep_agent
+        language = getattr(getattr(agent, "system_prompt_builder", None), "language", "cn")
+        texts = _TEXTS["en" if language == "en" else "cn"]
+        return [{"label": texts[key][0], "value": value, "description": texts[key][1]}
+                for key, value in (("approve", "allow_once"), ("reject", "reject"))]
+
     async def resolve_interrupt(
         self,
         ctx: AgentCallbackContext,
@@ -178,7 +190,7 @@ class UndoConfirmRail(ConfirmInterruptRail):
             self._plans[call_id] = plan.plan_id
             return self.interrupt(InterruptRequest(
                 message=render_plan(plan), payload_schema=self.request.payload_schema,
-                metadata={"undo_plan": plan.model_dump(mode="json")},
+                ui_options=self._options(), metadata={"undo_plan": plan.model_dump(mode="json")},
             ))
         plan_id = self._plans.pop(call_id, None)
         payload = user_input.model_dump() if isinstance(user_input, ConfirmPayload) else user_input
