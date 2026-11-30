@@ -52,6 +52,8 @@ async def test_a_model_undo_runs_only_after_the_person_approves(tmp_path, runner
         [(call_id, request)] = pending(paused)
         assert call_id == "u1" and (ws / "report.md").exists(), "nothing ran before the person answered"
         assert "#1 bash" in request.message and request.metadata["undo_plan"]["selected"] == [1]
+        assert [o["value"] for o in request.ui_options] == ["allow_once", "reject"], \
+            "a host offers no way to remember the answer: every model undo is asked"
         await run(ag, by_call_id("u1", APPROVE), "s1")
 
     assert not (ws / "report.md").exists() and (ws / "a.csv").read_text() == "A"
