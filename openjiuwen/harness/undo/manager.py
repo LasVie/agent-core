@@ -12,8 +12,8 @@ a background process and a model-given reverse command make up the call's
 list. Operations are picked for undo (``initiator`` says by whom);
 :meth:`UndoManager.plan_undo` adds every later operation on the same objects and
 :meth:`UndoManager.apply_undo` undoes them newest first once a person confirmed.
-The undo is recorded as an operation of its own, so it can be undone again, and
-the model is told what was undone.
+The undo is recorded as an operation of its own, which is final (it cannot be
+undone), and the model is told what was undone.
 """
 
 from __future__ import annotations
@@ -492,18 +492,15 @@ class UndoManager:
             await store.put_op(undo_record)
             plan.status, plan.undo_op_id = UndoStatus.APPLYING, undo_record.op_id
             await store.put_plan(plan)
-            before = await self._observe_before(undo_record, [records[op.op_id] for op in plan.operations])
+            # Scanned like a call, so the files it puts back are not taken for someone's later edits.
+            before = await self._observe_before(undo_record)
             failed_objects: set[planning.Obj] = set()
-            ran_reverse = False
             for planned in plan.operations:
                 record = records[planned.op_id]
                 if any(planning.related(a, b) for a in planning.objects(record) for b in failed_objects):
                     for action in planned.actions:
                         action.outcome, action.message = EffectOutcome.SKIPPED, "an undo on the same object failed"
                     continue
-                ran_reverse |= bool(record.undo_tool) and not any(
-                    a.action_id in approval.cancelled_actions for a in planned.actions if a.kind == ActionKind.COMMAND
-                )
                 await self._undo_operation(record, planned, plan, approval)
                 outcomes = [a.outcome for a in planned.actions]
                 if EffectOutcome.FAILED in outcomes:
@@ -513,9 +510,6 @@ class UndoManager:
                     record.undone_by = undo_record.op_id
                     await store.put_op(record)
             undo_record = await self._observe_after(before, None, None)
-            if ran_reverse:
-                undo_record.category = EffectCategory.IRREVERSIBLE
-                undo_record.detail = "it ran a reverse command, which has no reverse of its own"
             undo_record.status, undo_record.completed_at = OpStatus.SUCCEEDED, time.time()
             await store.put_op(undo_record)
             done = all(op.undone for op in plan.operations)
@@ -758,7 +752,7 @@ class UndoManager:
                 record.op_id = await store.next_op_id(session_id)
                 await store.put_op(record)
             self._inflight.add((session_id, record.op_id))
-            before = await self._observe_before(record, [], args=args)
+            before = await self._observe_before(record, args=args)
         except Exception:  # Fail closed: the call must not run unrecorded.
             logger.exception("undo: cannot record the intent of %s; the call is skipped", tool_name)
             inputs.tool_result = {"success": False, "error": _UNRECORDED}
@@ -802,9 +796,7 @@ class UndoManager:
         finally:
             self._inflight.discard((session_id, record.op_id))
 
-    async def _observe_before(
-        self, record: OperationRecord, undoing: list[OperationRecord], *, args: dict | None = None,
-    ) -> _Before:
+    async def _observe_before(self, record: OperationRecord, *, args: dict | None = None) -> _Before:
         """Scan, list packages and back up outside paths before ``record`` changes anything."""
         manifest = await self._scan() if self._workspace is not None else None
         envs = await self._list_envs(manifest) if manifest is not None else {}
@@ -816,8 +808,6 @@ class UndoManager:
                 manager = await asyncio.to_thread(resolve_global, manager, root)
             if manager is not None:
                 managers.append(manager)
-        for undone in undoing:  # Redo of an undo needs the lists its commands change.
-            managers += [c.key.split("::", 1)[0] for c in undone.changes if c.kind == ChangeKind.GLOBAL]
         global_before = None
         if managers:
             manager = managers[0]
@@ -830,9 +820,6 @@ class UndoManager:
             declared = [p for p in paths if isinstance(p, str)] if isinstance(paths, list) else []
             declared += self._outside_file(record.tool_name, args)
             cwd = Path(str(args.get("workdir") or (self._workspace.root if self._workspace else Path.cwd())))
-        else:
-            declared = [b.path for undone in undoing for b in undone.external_backups if b.error is None]
-            cwd = self._workspace.root if self._workspace else Path.cwd()
         if declared:
             record.external_backups = await asyncio.to_thread(self._back_up, declared, cwd)
             await self._undo_store().put_op(record)

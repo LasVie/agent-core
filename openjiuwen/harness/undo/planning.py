@@ -7,7 +7,8 @@ its changes. Two objects are the same when their kind and key match; a workspace
 or outside path is also the same as anything below it, and an environment is the
 same as each package in it. Undoing an operation takes along every later
 operation, not yet undone, that changed one of its objects, and so on; all of
-them are undone newest first.
+them are undone newest first. An undo is final: it cannot be undone and is never
+taken along.
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ from openjiuwen.harness.undo.manifest import Entry, EntryKind
 from openjiuwen.harness.undo.models import Change, ChangeKind, OperationRecord, OpStatus
 
 Obj = tuple[ChangeKind, str]
+
+FINAL_UNDO = "it is an undo; an undo cannot be undone"
 
 
 def objects(record: OperationRecord) -> set[Obj]:
@@ -59,6 +62,8 @@ def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda
 
     ``has_object`` says whether a file digest is still in the object store.
     """
+    if record.undo_of:
+        return [FINAL_UNDO]
     reasons: list[str] = []
     if record.status == OpStatus.INTENDED:
         reasons.append("its outcome is unknown: the process stopped before the call finished")
@@ -81,14 +86,17 @@ def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda
 
 
 def closure(records: list[OperationRecord], selected: set[int]) -> list[OperationRecord]:
-    """The selected operations and every later one, not yet undone, sharing an object; newest first."""
+    """The selected operations and every later one, not yet undone and not an undo, sharing an object; newest first.
+
+    An undo between them put its objects back to what the operations before it left, so it stays as it is.
+    """
     chosen = {record.op_id: record for record in records if record.op_id in selected}
     pending = list(chosen.values())
     while pending:
         current = pending.pop()
         mine = objects(current)
         for later in records:
-            if later.op_id <= current.op_id or later.op_id in chosen or later.undone_by is not None:
+            if later.op_id <= current.op_id or later.op_id in chosen or later.undone_by is not None or later.undo_of:
                 continue
             if any(related(a, b) for a in mine for b in objects(later)):
                 chosen[later.op_id] = later

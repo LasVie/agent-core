@@ -6,8 +6,8 @@ An *operation* is one tool call and everything it left behind. Each operation
 lists its *changes*: one per object it touched (a workspace path, a package in a
 dependency environment, a global package, a path outside the workspace, a
 background process). Undoing an operation brings each of its objects back to the
-state before the call. An undo is itself recorded as an operation, so it can be
-undone again.
+state before the call. An undo is itself recorded as an operation; it is final
+and cannot be undone.
 """
 
 from __future__ import annotations
