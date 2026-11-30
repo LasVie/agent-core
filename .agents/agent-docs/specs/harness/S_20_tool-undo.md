@@ -62,7 +62,7 @@ files:
 10. **一个目录一个会话**：工作区锁被其他会话持有时，本会话该轮不记录任何操作、照常运行，并发一次 `UndoEventKind.UNAVAILABLE`。
 11. **存储在工作区外**：`storage_dir` 位于工作区内时绑定失败（`check_workspace`）。
 12. **模型的撤销必经人确认**：`undo_operations` 每次调用都由 `UndoConfirmRail` 先 `plan_undo(initiator=MODEL)`，以撤销单发起确认中断
-    （`InterruptRequest.metadata["undo_plan"]`），不适用自动确认；人批准后 rail 把撤销单号写进调用参数，工具才 `apply_undo`；人拒绝时作废撤销单、不执行工具。
+    （`InterruptRequest.metadata["undo_plan"]`；`ui_options` 只给 `allow_once`、`reject` 两项，宿主不提供"记住"），不适用自动确认；人批准后 rail 把撤销单号写进调用参数，工具才 `apply_undo`；人拒绝时作废撤销单、不执行工具。
     编号不存在或灰显时直接拒绝调用，不打扰人。模型发起的撤销说明只作为工具结果返回，不进待写说明。
 
 ## 接口契约
