@@ -48,6 +48,8 @@
   .plan-op { margin:10px 0; } .plan-op h4 { margin:0 0 4px; font-size:13px; }
   .plan-op label { display:block; font-size:13px; padding:1px 0; }
   .warn { color:var(--warn); } .err { color:var(--danger); } .muted { color:var(--muted); }
+  .field { display:block; margin:8px 0; } .field span { display:block; font-size:12px; color:var(--muted); margin-bottom:2px; }
+  .field input, .field select { width:100%; padding:6px 8px; border:1px solid var(--line); border-radius:6px; font:inherit; }
   .outcome-undone { color:var(--ok); } .outcome-failed { color:var(--danger); } .outcome-kept, .outcome-cancelled, .outcome-skipped { color:var(--warn); }
 </style>
 </head>
@@ -55,6 +57,7 @@
 <header>
   <b>工具撤销测试</b>
   <span class="meta" id="meta">连接中…</span>
+  <button id="model-settings">模型设置</button>
   <button id="new-session" title="开新会话；旧会话的记录保留">新会话</button>
 </header>
 <main>
@@ -104,13 +107,39 @@ function say(kind, text) {
 }
 
 function setBusy(value) {
-  busy = value; $("send").disabled = value; $("send").textContent = value ? "运行中…" : "发送";
-  renderSide();
+  busy = value; $("send").textContent = value ? "运行中…" : "发送";
+  render();
 }
 
 function render() {
-  $("meta").textContent = `会话 ${state.session_id} · 工作区 ${state.workspace} · 模型 ${state.model}`;
+  const model = state.model ? `${state.model.model}（${state.model.provider}）` : "未设置";
+  $("meta").textContent = `会话 ${state.session_id} · 工作区 ${state.workspace} · 模型 ${model}`;
+  $("send").disabled = busy || !state.model;
+  $("model-settings").disabled = busy;
   renderSide();
+}
+
+function modelDialog() {
+  const m = state.model || { provider: "OpenAI", api_base: "", model: "" };
+  const options = state.providers.map(p => `<option ${p === m.provider ? "selected" : ""}>${esc(p)}</option>`).join("");
+  const body = `<label class="field"><span>厂商（兼容 OpenAI 接口的服务选 OpenAI）</span><select id="m-provider">${options}</select></label>
+    <label class="field"><span>API 地址</span><input id="m-base" value="${esc(m.api_base)}" placeholder="例如 https://api.deepseek.com/v1"></label>
+    <label class="field"><span>模型名</span><input id="m-name" value="${esc(m.model)}" placeholder="例如 deepseek-chat"></label>
+    <label class="field"><span>API key</span><input id="m-key" type="password" autocomplete="off" placeholder="${state.model ? "留空沿用当前 key（只在厂商和地址都不变时）" : ""}"></label>
+    <p class="muted">key 只留在本机这个服务进程的内存里：不写文件，也不会再发回页面。保存时会先用一句短消息试一下模型。${state.rounds.length ? "已有对话时换模型会开新会话，旧会话的记录保留。" : ""}</p>
+    <p class="err" id="m-error"></p>`;
+  openDialog("模型设置", "", body, [
+    ["取消", "", async () => $("dialog").close()],
+    ["保存并测试", "primary", async () => {
+      $("m-error").textContent = "测试中…";
+      const { ok, data } = await api("/api/model", { provider: $("m-provider").value, api_base: $("m-base").value,
+                                                  model: $("m-name").value, api_key: $("m-key").value });
+      if (!ok) { $("m-error").textContent = data.error; return; }
+      $("dialog").close();
+      if (data.renewed) { $("chat").innerHTML = ""; selected.clear(); }
+      say("system", `模型已设置为 ${data.model.model}。${data.renewed ? "已开新会话，旧会话的记录保留。" : ""}`);
+    }],
+  ]);
 }
 
 function renderSide() {
@@ -183,7 +212,7 @@ function openDialog(title, sub, body, buttons) {
   $("d-title").textContent = title; $("d-sub").textContent = sub; $("d-body").innerHTML = body; $("d-foot").innerHTML = "";
   for (const [label, cls, handler] of buttons) {
     const b = document.createElement("button"); b.textContent = label; if (cls) b.className = cls;
-    b.onclick = async () => { b.disabled = true; await handler(); };
+    b.onclick = async () => { b.disabled = true; try { await handler(); } finally { b.disabled = false; } };
     $("d-foot").appendChild(b);
   }
   if (!$("dialog").open) $("dialog").showModal();
@@ -253,8 +282,9 @@ $("undo-selected").onclick = () => planUndo([...selected]);
 $("refresh").onclick = () => api("/api/state");
 $("tab-undo").onclick = () => { tab = "undo"; renderSide(); };
 $("tab-files").onclick = () => { tab = "files"; renderSide(); };
+$("model-settings").onclick = () => modelDialog();
 $("new-session").onclick = async () => { await api("/api/new_session", {}); $("chat").innerHTML = ""; selected.clear(); say("system", "已开新会话。旧会话的记录保留，但它不再占用这个目录。"); };
-api("/api/state");
+api("/api/state").then(() => { if (state && !state.model) modelDialog(); });
 </script>
 </body>
 </html>

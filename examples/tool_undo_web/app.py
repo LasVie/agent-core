@@ -7,13 +7,14 @@ lists what each tool call changed and how undoing it works; pick operations,
 read the plan and confirm. When the model asks for an undo itself, the page
 shows the plan and waits for your answer.
 
-    .venv/bin/python examples/tool_undo_web/app.py --workspace ~/undo-demo \
-        --llm-config path/to/llm.yaml [--model NAME] [--port 8765]
+    .venv/bin/python examples/tool_undo_web/app.py --workspace ~/undo-demo [--port 8765]
 
-``--llm-config`` takes ``endpoints: [{provider, api_base, api_key, models: [...]}]``;
-without it the model comes from ``OPENJIUWEN_API_BASE``, ``OPENJIUWEN_API_KEY``
-and ``OPENJIUWEN_MODEL``. The agent's shell runs without an allowlist in the
-workspace: use a directory you can afford to lose.
+Set the model in the page. The key stays in this process's memory: it is not
+written anywhere and the page never gets it back. A model can also be given at
+start with ``--llm-config`` (``endpoints: [{provider, api_base, api_key, models: [...]}]``)
+or ``OPENJIUWEN_API_BASE``, ``OPENJIUWEN_API_KEY`` and ``OPENJIUWEN_MODEL``.
+The agent's shell runs without an allowlist in the workspace: use a directory
+you can afford to lose.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ import yaml
 from aiohttp import web
 
 from openjiuwen.core.foundation.llm.model import Model
-from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig
+from openjiuwen.core.foundation.llm.schema.config import ModelClientConfig, ModelRequestConfig, ProviderType
 from openjiuwen.core.runner import Runner
 from openjiuwen.core.session import InteractiveInput
 from openjiuwen.core.single_agent.schema.agent_card import AgentCard
@@ -44,16 +45,24 @@ SYSTEM_PROMPT = (
     "list_undo_operations and ask for an undo with undo_operations, which the user confirms."
 )
 _MAX_FILES = 300
+PROVIDERS = [p.value for p in ProviderType if p not in (
+    ProviderType.OpenAIAccount, ProviderType.InferenceAffinity, ProviderType.AscendAffinity, ProviderType.IntelliRouter,
+)]
 
 
-def _model(args: argparse.Namespace) -> Model:
+def _start_model(args: argparse.Namespace) -> tuple[str, str, str, str] | None:
+    """(provider, api_base, api_key, model) from the command line or the environment; None to set it in the page."""
     if args.llm_config:
         endpoint = yaml.safe_load(Path(args.llm_config).expanduser().read_text())["endpoints"][0]
-        api_base, api_key, provider = endpoint["api_base"], endpoint["api_key"], endpoint.get("provider", "OpenAI")
-        name = args.model or (endpoint.get("models") or [None])[0]
-    else:
-        api_base, api_key, provider = os.environ["OPENJIUWEN_API_BASE"], os.environ["OPENJIUWEN_API_KEY"], "OpenAI"
-        name = args.model or os.environ["OPENJIUWEN_MODEL"]
+        name = args.model or (endpoint.get("models") or [""])[0]
+        return endpoint.get("provider", "OpenAI"), endpoint["api_base"], endpoint["api_key"], name
+    if os.environ.get("OPENJIUWEN_API_BASE") and os.environ.get("OPENJIUWEN_API_KEY"):
+        return ("OpenAI", os.environ["OPENJIUWEN_API_BASE"], os.environ["OPENJIUWEN_API_KEY"],
+                args.model or os.environ.get("OPENJIUWEN_MODEL", ""))
+    return None
+
+
+def _model(provider: str, api_base: str, api_key: str, name: str) -> Model:
     return Model(
         model_client_config=ModelClientConfig(client_provider=provider, api_key=api_key, api_base=api_base),
         model_config=ModelRequestConfig(model=name),
@@ -64,14 +73,43 @@ class Demo:
     def __init__(self, args: argparse.Namespace):
         self.workspace = Path(args.workspace).expanduser().resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
-        self.model = _model(args)
-        self.model_name = self.model.model_config.model_name
-        storage = Path(args.storage).expanduser()
-        self.agent_data = storage / "agent-data"
-        self.undo = UndoManager(storage_dir=storage / "records", workspace_root=self.workspace)
+        self.storage = Path(args.storage).expanduser()
+        self.agent_data = self.storage / "agent-data"
+        self.undo = self._undo_manager()
         self.session_id = f"web_{uuid.uuid4().hex[:8]}"
         self.lock = asyncio.Lock()
         self.agent = None
+        self.model: Model | None = None
+        self.model_info: dict[str, str] | None = None
+        """Provider, address and name of the model in use; never the key."""
+        self.start_model = _start_model(args)
+
+    def _undo_manager(self) -> UndoManager:
+        return UndoManager(storage_dir=self.storage / "records", workspace_root=self.workspace)
+
+    def use_model(self, provider: str, api_base: str, api_key: str, name: str) -> bool:
+        """Build the agent on this model; True when that started a new session.
+
+        The first model keeps the current session. A later one gets a new agent, and with it a
+        new undo manager and session: the old session's records stay in storage.
+        """
+        renewed = self.agent is not None
+        if renewed:
+            self.undo.release_session(self.session_id)
+            self.undo = self._undo_manager()
+            self.session_id = f"web_{uuid.uuid4().hex[:8]}"
+        self.model = _model(provider, api_base, api_key, name)
+        self.model_info = {"provider": provider, "api_base": api_base, "model": name}
+        self.build()
+        return renewed
+
+    def same_endpoint_key(self, provider: str, api_base: str) -> str | None:
+        """The key in use, only for the same provider and address: a key is never sent to another host."""
+        if self.model is None or self.model_info is None:
+            return None
+        if (self.model_info["provider"], self.model_info["api_base"]) != (provider, api_base):
+            return None
+        return self.model.model_client_config.api_key
 
     def build(self) -> None:
         card = SysOperationCard(
@@ -90,8 +128,8 @@ class Demo:
     async def state(self) -> dict[str, Any]:
         rounds = await self.undo.list_rounds(self.session_id)
         return {
-            "session_id": self.session_id, "workspace": str(self.workspace), "model": self.model_name,
-            "rounds": [r.model_dump(mode="json") for r in rounds], "files": self.files(),
+            "session_id": self.session_id, "workspace": str(self.workspace), "model": self.model_info,
+            "providers": PROVIDERS, "rounds": [r.model_dump(mode="json") for r in rounds], "files": self.files(),
         }
 
     def files(self) -> list[str]:
@@ -107,6 +145,8 @@ class Demo:
         return found
 
     async def run(self, query: Any) -> dict[str, Any]:
+        if self.agent is None:
+            return {"result_type": "error", "output": "还没有设置模型：点右上角「模型设置」。", **await self.state()}
         try:
             result = await Runner.run_agent(agent=self.agent,
                                             inputs={"query": query, "conversation_id": self.session_id})
@@ -173,6 +213,23 @@ def routes(demo: Demo) -> list[web.RouteDef]:
             pass
         return web.json_response(await demo.state())
 
+    async def set_model(request):
+        body = await request.json()
+        provider = str(body.get("provider") or "OpenAI").strip()
+        api_base = str(body.get("api_base") or "").strip()
+        name = str(body.get("model") or "").strip()
+        api_key = str(body.get("api_key") or "").strip() or demo.same_endpoint_key(provider, api_base) or ""
+        if not (api_base and name and api_key):
+            return web.json_response({"error": "地址、模型名和 key 都要填（换了地址或厂商要重新填 key）。"}, status=400)
+        try:  # One short call, so a wrong key or name shows up here and not in the first chat.
+            await _model(provider, api_base, api_key, name).invoke("Reply with OK.", timeout=60)
+        except Exception as exc:  # Shown to the person, with the key masked if the provider echoed it.
+            message = f"{type(exc).__name__}: {exc}"[:800].replace(api_key, "***")
+            return web.json_response({"error": f"模型调用失败：{message}"}, status=400)
+        async with demo.lock:
+            renewed = demo.use_model(provider, api_base, api_key, name)
+        return web.json_response({"renewed": renewed, **await demo.state()})
+
     async def new_session(_request):
         async with demo.lock:
             demo.undo.release_session(demo.session_id)
@@ -183,13 +240,14 @@ def routes(demo: Demo) -> list[web.RouteDef]:
         web.get("/", index), web.get("/api/state", get_state), web.post("/api/chat", chat),
         web.post("/api/answer", answer), web.post("/api/plan", plan), web.post("/api/apply", apply),
         web.post("/api/decline", decline), web.post("/api/new_session", new_session),
+        web.post("/api/model", set_model),
     ]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Try tool undo in a web page.")
     parser.add_argument("--workspace", required=True, help="Directory the agent works in.")
-    parser.add_argument("--llm-config", help="YAML with endpoints: [{provider, api_base, api_key, models}].")
+    parser.add_argument("--llm-config", help="Optional YAML with endpoints: [{provider, api_base, api_key, models}].")
     parser.add_argument("--model", help="Model name; defaults to the first one in the config.")
     parser.add_argument("--storage", default="~/.openjiuwen/undo-demo", help="Where undo keeps its records.")
     parser.add_argument("--host", default="127.0.0.1")
@@ -199,7 +257,8 @@ def main() -> None:
 
     async def start(_app):
         await Runner.start()
-        demo.build()
+        if demo.start_model is not None:
+            demo.use_model(*demo.start_model)
 
     async def stop(_app):
         await Runner.stop()
@@ -208,7 +267,8 @@ def main() -> None:
     app.add_routes(routes(demo))
     app.on_startup.append(start)
     app.on_cleanup.append(stop)
-    print(f"Undo demo: http://{args.host}:{args.port}  workspace={demo.workspace}  model={demo.model_name}")
+    model = demo.start_model[3] if demo.start_model else "not set, set it in the page"
+    print(f"Undo demo: http://{args.host}:{args.port}  workspace={demo.workspace}  model={model}")
     web.run_app(app, host=args.host, port=args.port, print=None)
 
 

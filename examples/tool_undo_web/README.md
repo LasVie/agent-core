@@ -5,13 +5,16 @@
 设计见 `.agents/agent-docs/designs/active/D-20261129-1937-tool-undo/design.md`，契约见 `specs/harness/S_20_tool-undo.md`。
 
 ```bash
-.venv/bin/python examples/tool_undo_web/app.py \
-    --workspace ~/undo-demo \
-    --llm-config path/to/llm.yaml        # endpoints: [{provider, api_base, api_key, models: [...]}]
-# 打开 http://127.0.0.1:8765
+.venv/bin/python examples/tool_undo_web/app.py --workspace ~/undo-demo
+# 打开 http://127.0.0.1:8765，在「模型设置」里填厂商、API 地址、模型名和 key
 ```
 
-不给 `--llm-config` 时从环境变量 `OPENJIUWEN_API_BASE`、`OPENJIUWEN_API_KEY`、`OPENJIUWEN_MODEL` 读取模型。
+保存模型时先用一句短消息试调一次，失败就在设置框里显示原因。key 只留在服务进程的内存里：不写文件，
+页面也拿不回来；只换模型名时 key 可以留空，换了厂商或地址就要重填，旧 key 不会发给新地址。
+已有对话时换模型会开新会话，旧会话的撤销记录保留。
+
+也可以启动时给模型：`--llm-config path/to/llm.yaml`（`endpoints: [{provider, api_base, api_key, models: [...]}]`），
+或环境变量 `OPENJIUWEN_API_BASE`、`OPENJIUWEN_API_KEY`、`OPENJIUWEN_MODEL`。
 撤销记录默认存在 `~/.openjiuwen/undo-demo`（`--storage` 可改）。
 
 **注意**：智能体的 shell 不设命令白名单，可以在工作区里执行任何命令。请用一个可以随便改的目录。
