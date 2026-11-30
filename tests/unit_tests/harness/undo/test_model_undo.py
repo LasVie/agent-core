@@ -7,6 +7,8 @@ import json
 
 import pytest
 
+from openjiuwen.core.foundation.tool import Tool, ToolCard, ToolExposure
+from openjiuwen.harness.undo.tool import LIST_TOOL, UNDO_TOOL
 from tests.unit_tests.fixtures.deep_agent_interrupts import APPROVE, by_call_id, pending, run, scripted, tool_results_seen
 from tests.unit_tests.fixtures.mock_llm import create_tool_call_response
 from tests.unit_tests.harness.undo.support import agent, bash, manager, model, ops, runner  # noqa: F401
@@ -85,3 +87,27 @@ async def test_a_model_undo_of_an_unknown_number_is_refused_without_asking(tmp_p
     assert pending(result) == []
     [(_, content)] = [r for r in tool_results_seen(llm, -1) if r[0] == "u1"]
     assert "not planned" in str(content) and "#42" in str(content)
+
+
+class _OtherTool(Tool):
+    def __init__(self):
+        super().__init__(ToolCard(id="other_tool_probe", name="other_tool", description="Another tool.",
+                                  input_params={"type": "object", "properties": {}}))
+
+    async def invoke(self, inputs, **kwargs):
+        return {"success": True}
+
+    async def stream(self, inputs, **kwargs):
+        yield await self.invoke(inputs, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_the_undo_tools_stay_visible_when_tools_load_progressively(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    deep = agent(ws, um, tools=[_OtherTool()], progressive_tool_enabled=True)
+    with scripted(model()):
+        await run(deep, "hello", "s1")
+    exposure = {name: deep.ability_manager.get(name).exposure for name in ("other_tool", LIST_TOOL, UNDO_TOOL)}
+    assert exposure == {"other_tool": ToolExposure.DEFERRED, LIST_TOOL: ToolExposure.DIRECT,
+                        UNDO_TOOL: ToolExposure.DIRECT}, "the model can ask for an undo without tool_search"
