@@ -51,14 +51,14 @@ files:
 4. **不经确认不执行**：`plan_undo` 只计算并保存撤销单；`apply_undo` 才执行。`initiator=HUMAN` 时会话须没有正在运行的轮。
    `apply_undo` 先用相同选择重算撤销单，`signature` 与确认时不同则拒绝且不做任何改动。
 5. **同一对象从新到旧连带**：两个对象相同指 kind 与 key 相同；`PATH`/`EXTERNAL` 还包括互为上下级的路径；
-   `ENVIRONMENT` 与其中的 `PACKAGE`（键 `<env>::<name>`）相同。选中操作之后、未撤销、改过相同对象的操作递归加入，按 `op_id` 降序执行。
+   `ENVIRONMENT` 与其中的 `PACKAGE`（键 `<env>::<name>`）相同。选中操作之后、未撤销、本身不是撤销、改过相同对象的操作递归加入，按 `op_id` 降序执行。
 6. **灰显的操作不能被直接选中**：有 `planning.blockers` 的操作直接选中时被拒绝；被连带进来时执行其可撤部分，其余列在 `PlannedOperation.blockers`。
 7. **之后被改过的路径默认保留**：撤销单中每个路径取撤销单里最新相关操作的改后状态，与当前状态（工作区按扫描，外部路径按 `changed_since`）比较，
    不同则进 `changed_after`；执行时这些路径记 `KEPT`，除非在 `UndoApproval.include_changed` 中。
 8. **失败不扩散**：某操作有动作 `FAILED` 时，撤销单中更早的、与它共享对象的操作全部记 `SKIPPED`；其余操作照常执行；撤销单结果为 `PARTIAL`。
    一个操作只有在没有 `FAILED`、也没有 `CANCELLED` 的动作时才算撤销（填 `undone_by`）。
-9. **撤销是操作**：每次执行产生一条 `tool_name="undo"`、`undo_of=[…]` 的操作记录，执行前后同样扫描、列包、备份外部路径，因而可被再次撤销（重做）。
-   执行过声明撤销命令或撤销工具的撤销记录为 `IRREVERSIBLE`（该命令没有反向）。
+9. **撤销是终态**：每次执行产生一条 `tool_name="undo"`、`undo_of=[…]` 的操作记录，执行前后同样扫描工作区和依赖环境（清单列出它改回的路径，基线随之更新），
+   不列全局包、不备份外部路径。它本身不能撤销（`planning.blockers` 只返回 `FINAL_UNDO`），也不会被连带（见 5）。
 10. **一个目录一个会话**：工作区锁被其他会话持有时，本会话该轮不记录任何操作、照常运行，并发一次 `UndoEventKind.UNAVAILABLE`。
 11. **存储在工作区外**：`storage_dir` 位于工作区内时绑定失败（`check_workspace`）。
 12. **模型的撤销必经人确认**：`undo_operations` 每次调用都由 `UndoConfirmRail` 先 `plan_undo(initiator=MODEL)`，以撤销单发起确认中断
