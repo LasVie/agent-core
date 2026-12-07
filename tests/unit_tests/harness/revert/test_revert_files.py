@@ -286,7 +286,9 @@ async def test_records_survive_a_restart(tmp_path, runner):
     listed = {op.op_id: op for round_view in await fresh.list_rounds("s1") for op in round_view.operations}
     assert listed[7].interrupted and listed[7].reason == INTERRUPTED and not listed[7].revertible
     _, result = await revert(fresh, [1])
-    assert result.status == RevertStatus.COMPLETED and not (ws / "report.md").exists()
+    assert not (ws / "report.md").exists()
+    # The stale copy shares #1's files, so it is taken along; what it changed is unknown, so it is only partly done.
+    assert result.status == RevertStatus.PARTIAL and [op.op_id for op in result.operations if op.partial] == [7]
 
 
 async def _until(check, timeout: float = 20.0) -> None:
