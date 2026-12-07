@@ -1,10 +1,10 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""One session with undo per workspace at a time.
+"""One session with revert per workspace at a time.
 
 The scans around a tool call cannot tell who changed a file, so a second session
 working in the same workspace would see its changes listed under the first
-session's calls, and undone with them. The first session to start a round holds
+session's calls, and reverted with them. The first session to start a round holds
 the workspace until it is released or its process ends.
 
 Inside a process the holder is a session id; across processes it is an
@@ -38,7 +38,7 @@ class WorkspaceLock:
         if self.holder == session_id:
             return None
         if self.holder is not None:
-            return f"session {self.holder} already has undo on in this workspace"
+            return f"session {self.holder} already has revert on in this workspace"
         if fcntl is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -47,7 +47,7 @@ class WorkspaceLock:
             except OSError:
                 holder = os.read(fd, 200).decode(errors="replace").strip() or "unknown"
                 os.close(fd)
-                return f"another process already has undo on in this workspace ({holder})"
+                return f"another process already has revert on in this workspace ({holder})"
             os.ftruncate(fd, 0)
             os.write(fd, f"session {session_id}, pid {os.getpid()}".encode())
             self._fd = fd

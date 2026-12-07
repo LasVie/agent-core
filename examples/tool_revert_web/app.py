@@ -1,13 +1,13 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""A small web page to try tool undo with a real model.
+"""A small web page to try tool revert with a real model.
 
 One DeepAgent works in a directory of your choice. After every round the page
-lists what each tool call changed and how undoing it works; pick operations,
-read the plan and confirm. When the model asks for an undo itself, the page
+lists what each tool call changed and how reverting it works; pick operations,
+read the plan and confirm. When the model asks for a revert itself, the page
 shows the plan and waits for your answer.
 
-    .venv/bin/python examples/tool_undo_web/app.py --workspace ~/undo-demo [--port 8765]
+    .venv/bin/python examples/tool_revert_web/app.py --workspace ~/revert-demo [--port 8765]
 
 Set the model in the page. The key stays in this process's memory: it is not
 written anywhere and the page never gets it back. A model can also be given at
@@ -36,13 +36,13 @@ from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperationCard
 from openjiuwen.harness.factory import create_deep_agent
 from openjiuwen.harness.rails import SysOperationRail
-from openjiuwen.harness.undo import UndoApproval, UndoManager
+from openjiuwen.harness.revert import RevertApproval, RevertManager
 
 HERE = Path(__file__).resolve().parent
 SYSTEM_PROMPT = (
     "You are a coding agent working in the current directory. Use the shell and file tools to do what the user "
-    "asks. Every operation you run can be undone by the user; you can read the undo list with "
-    "list_undo_operations and ask for an undo with undo_operations, which the user confirms."
+    "asks. Every operation you run can be reverted by the user; you can read the revert list with "
+    "list_revertible_operations and ask for a revert with revert_operations, which the user confirms."
 )
 _MAX_FILES = 300
 PROVIDERS = [p.value for p in ProviderType if p not in (
@@ -75,7 +75,7 @@ class Demo:
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.storage = Path(args.storage).expanduser()
         self.agent_data = self.storage / "agent-data"
-        self.undo = self._undo_manager()
+        self.revert = self._revert_manager()
         self.session_id = f"web_{uuid.uuid4().hex[:8]}"
         self.lock = asyncio.Lock()
         self.agent = None
@@ -84,19 +84,19 @@ class Demo:
         """Provider, address and name of the model in use; never the key."""
         self.start_model = _start_model(args)
 
-    def _undo_manager(self) -> UndoManager:
-        return UndoManager(storage_dir=self.storage / "records", workspace_root=self.workspace)
+    def _revert_manager(self) -> RevertManager:
+        return RevertManager(storage_dir=self.storage / "records", workspace_root=self.workspace)
 
     def use_model(self, provider: str, api_base: str, api_key: str, name: str) -> bool:
         """Build the agent on this model; True when that started a new session.
 
         The first model keeps the current session. A later one gets a new agent, and with it a
-        new undo manager and session: the old session's records stay in storage.
+        new revert manager and session: the old session's records stay in storage.
         """
         renewed = self.agent is not None
         if renewed:
-            self.undo.release_session(self.session_id)
-            self.undo = self._undo_manager()
+            self.revert.release_session(self.session_id)
+            self.revert = self._revert_manager()
             self.session_id = f"web_{uuid.uuid4().hex[:8]}"
         self.model = _model(provider, api_base, api_key, name)
         self.model_info = {"provider": provider, "api_base": api_base, "model": name}
@@ -113,20 +113,20 @@ class Demo:
 
     def build(self) -> None:
         card = SysOperationCard(
-            id=f"undo_demo_{uuid.uuid4().hex[:8]}", mode=OperationMode.LOCAL,
+            id=f"revert_demo_{uuid.uuid4().hex[:8]}", mode=OperationMode.LOCAL,
             work_config=LocalWorkConfig(work_dir=str(self.workspace), shell_allowlist=None),
         )
         Runner.resource_mgr.add_sys_operation(card)
         # The agent's own files (identity, memory, todo) live apart from the directory it works in.
         self.agent = create_deep_agent(
-            model=self.model, card=AgentCard(id=f"undo_demo_{uuid.uuid4().hex[:8]}", name="UndoDemo"),
+            model=self.model, card=AgentCard(id=f"revert_demo_{uuid.uuid4().hex[:8]}", name="RevertDemo"),
             workspace=str(self.agent_data), sys_operation=Runner.resource_mgr.get_sys_operation(card.id),
-            rails=[SysOperationRail(), *self.undo.rails()], enable_task_loop=False, max_iterations=30,
+            rails=[SysOperationRail(), *self.revert.rails()], enable_task_loop=False, max_iterations=30,
             system_prompt=SYSTEM_PROMPT, language="cn", cwd=str(self.workspace), restrict_to_work_dir=False,
         )
 
     async def state(self) -> dict[str, Any]:
-        rounds = await self.undo.list_rounds(self.session_id)
+        rounds = await self.revert.list_rounds(self.session_id)
         return {
             "session_id": self.session_id, "workspace": str(self.workspace), "model": self.model_info,
             "providers": PROVIDERS, "rounds": [r.model_dump(mode="json") for r in rounds], "files": self.files(),
@@ -158,7 +158,7 @@ class Demo:
                 "call_id": item.payload.id,
                 "kind": str(getattr(item.payload.value, "interrupt_kind", "")),
                 "message": getattr(item.payload.value, "message", ""),
-                "plan": (getattr(item.payload.value, "metadata", None) or {}).get("undo_plan"),
+                "plan": (getattr(item.payload.value, "metadata", None) or {}).get("revert_plan"),
             } for item in result.get("state", [])]
         return {**reply, **await self.state()}
 
@@ -189,7 +189,7 @@ def routes(demo: Demo) -> list[web.RouteDef]:
     async def plan(request):
         body = await request.json()
         try:
-            planned = await demo.undo.plan_undo(demo.session_id, [int(n) for n in body.get("op_ids") or []])
+            planned = await demo.revert.plan_revert(demo.session_id, [int(n) for n in body.get("op_ids") or []])
         except Exception as exc:  # Shown to the person as is.
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response({"plan": planned.model_dump(mode="json")})
@@ -197,7 +197,7 @@ def routes(demo: Demo) -> list[web.RouteDef]:
     async def apply(request):
         body = await request.json()
         try:
-            result = await demo.undo.apply_undo(UndoApproval(
+            result = await demo.revert.apply_revert(RevertApproval(
                 plan_id=body["plan_id"], include_changed=body.get("include_changed") or [],
                 cancelled_actions=body.get("cancelled_actions") or [],
             ))
@@ -208,7 +208,7 @@ def routes(demo: Demo) -> list[web.RouteDef]:
     async def decline(request):
         body = await request.json()
         try:
-            await demo.undo.decline_undo(body["plan_id"])
+            await demo.revert.decline_revert(body["plan_id"])
         except Exception:  # Already applied or declined: nothing to do.
             pass
         return web.json_response(await demo.state())
@@ -232,7 +232,7 @@ def routes(demo: Demo) -> list[web.RouteDef]:
 
     async def new_session(_request):
         async with demo.lock:
-            demo.undo.release_session(demo.session_id)
+            demo.revert.release_session(demo.session_id)
             demo.session_id = f"web_{uuid.uuid4().hex[:8]}"
         return web.json_response(await demo.state())
 
@@ -245,11 +245,11 @@ def routes(demo: Demo) -> list[web.RouteDef]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Try tool undo in a web page.")
+    parser = argparse.ArgumentParser(description="Try tool revert in a web page.")
     parser.add_argument("--workspace", required=True, help="Directory the agent works in.")
     parser.add_argument("--llm-config", help="Optional YAML with endpoints: [{provider, api_base, api_key, models}].")
     parser.add_argument("--model", help="Model name; defaults to the first one in the config.")
-    parser.add_argument("--storage", default="~/.openjiuwen/undo-demo", help="Where undo keeps its records.")
+    parser.add_argument("--storage", default="~/.openjiuwen/revert-demo", help="Where revert keeps its records.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
@@ -268,7 +268,7 @@ def main() -> None:
     app.on_startup.append(start)
     app.on_cleanup.append(stop)
     model = demo.start_model[3] if demo.start_model else "not set, set it in the page"
-    print(f"Undo demo: http://{args.host}:{args.port}  workspace={demo.workspace}  model={model}")
+    print(f"Revert demo: http://{args.host}:{args.port}  workspace={demo.workspace}  model={model}")
     web.run_app(app, host=args.host, port=args.port, print=None)
 
 

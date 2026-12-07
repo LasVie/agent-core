@@ -2,13 +2,13 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Operation records, rounds, plans and pending notes over a ``BaseKVStore``.
 
-Keys live under ``undo:``:
+Keys live under ``revert:``:
 
-- ``undo:<session>:op:<12-digit id>``, ``undo:<session>:op_seq``
-- ``undo:<session>:round:<6-digit number>``, ``undo:<session>:round_seq``
-- ``undo:<session>:notes``: undo notes the model has not been given yet
-- ``undo:plan:<id>``
-- ``undo:workspace:<key>:baseline``: the latest workspace scan
+- ``revert:<session>:op:<12-digit id>``, ``revert:<session>:op_seq``
+- ``revert:<session>:round:<6-digit number>``, ``revert:<session>:round_seq``
+- ``revert:<session>:notes``: revert notes the model has not been given yet
+- ``revert:plan:<id>``
+- ``revert:workspace:<key>:baseline``: the latest workspace scan
 """
 
 from __future__ import annotations
@@ -21,10 +21,10 @@ from pydantic import BaseModel
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
 from openjiuwen.core.foundation.store.base_kv_store import BaseKVStore
-from openjiuwen.harness.undo.manifest import ManifestRecord
-from openjiuwen.harness.undo.models import SCHEMA_VERSION, OperationRecord, RoundRecord, UndoPlan
+from openjiuwen.harness.revert.manifest import ManifestRecord
+from openjiuwen.harness.revert.models import SCHEMA_VERSION, OperationRecord, RoundRecord, RevertPlan
 
-_PREFIX = "undo"
+_PREFIX = "revert"
 _RecordT = TypeVar("_RecordT", bound=BaseModel)
 
 
@@ -44,7 +44,7 @@ def _load(model: type[_RecordT], raw: str | bytes | None) -> _RecordT | None:
     return record
 
 
-class UndoStore:
+class RevertStore:
     def __init__(self, kv_store: BaseKVStore):
         self._kv = kv_store
 
@@ -103,11 +103,11 @@ class UndoStore:
 
     # --------------------------------------------------------------------- plans
 
-    async def put_plan(self, plan: UndoPlan) -> None:
+    async def put_plan(self, plan: RevertPlan) -> None:
         await self._kv.set(f"{_PREFIX}:plan:{plan.plan_id}", plan.model_dump_json())
 
-    async def get_plan(self, plan_id: str) -> UndoPlan | None:
-        return _load(UndoPlan, await self._kv.get(f"{_PREFIX}:plan:{plan_id}"))
+    async def get_plan(self, plan_id: str) -> RevertPlan | None:
+        return _load(RevertPlan, await self._kv.get(f"{_PREFIX}:plan:{plan_id}"))
 
     # ----------------------------------------------------------------- workspace
 

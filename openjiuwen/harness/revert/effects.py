@@ -1,11 +1,11 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Side-effect declarations: what a tool does outside the workspace, and how to undo it.
+"""Side-effect declarations: what a tool does outside the workspace, and how to revert it.
 
 Workspace files and dependency directories are not effects here: the scans around
-each call find their changes, and undo puts them back. A declaration answers one
+each call find their changes, and revert puts them back. A declaration answers one
 question per tool: does it change anything else, and if so, can that change be
-undone? ``UNTRACKED_TOOLS`` lists the tools that change nothing worth undoing at
+reverted? ``UNTRACKED_TOOLS`` lists the tools that change nothing worth reverting at
 all; their calls are neither scanned nor listed.
 
 Tools whose effect is the same on every call are declared once in a table, keyed
@@ -39,36 +39,38 @@ class EffectCategory(str, Enum):
     NONE = "none"
     """No effect outside the workspace: reads, file edits, plans."""
     REVERSIBLE = "reversible"
-    """An effect that a declared undo tool reverses."""
+    """An effect that a declared revert tool reverses."""
     IRREVERSIBLE = "irreversible"
-    """An effect that cannot be undone, such as a sent message."""
+    """An effect that cannot be reverted, such as a sent message."""
     RETAINED = "retained"
-    """Kept on purpose, never undone, such as memory writes."""
+    """Kept on purpose, never reverted, such as memory writes."""
 
 
 class EffectDeclaration(BaseModel):
     """How one tool affects the world outside the workspace.
 
-    For a reversible tool, ``undo_args`` maps each argument of ``undo_tool`` to a
+    For a reversible tool, ``revert_args`` maps each argument of ``revert_tool`` to a
     path in the original call: ``"result.<key>[.<key>...]"`` reads the tool result,
-    ``"args.<key>[.<key>...]"`` reads the call arguments. ``undo_constants`` adds
+    ``"args.<key>[.<key>...]"`` reads the call arguments. ``revert_constants`` adds
     fixed arguments.
     """
 
     category: EffectCategory
-    undo_tool: str | None = None
-    undo_args: dict[str, str] = Field(default_factory=dict)
-    undo_constants: dict[str, Any] = Field(default_factory=dict)
+    revert_tool: str | None = None
+    revert_args: dict[str, str] = Field(default_factory=dict)
+    revert_constants: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def _check_undo(self) -> "EffectDeclaration":
-        if self.category == EffectCategory.REVERSIBLE and not self.undo_tool:
-            raise build_error(StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR, error_msg="a reversible tool needs an undo_tool")
-        for source in self.undo_args.values():
+    def _check_revert(self) -> "EffectDeclaration":
+        if self.category == EffectCategory.REVERSIBLE and not self.revert_tool:
+            raise build_error(
+                StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR, error_msg="a reversible tool needs a revert_tool",
+            )
+        for source in self.revert_args.values():
             if not source.startswith(("result.", "args.")):
                 raise build_error(
                     StatusCode.DEEPAGENT_CONFIG_PARAM_ERROR,
-                    error_msg=f"undo argument source must start with 'result.' or 'args.': {source}",
+                    error_msg=f"revert argument source must start with 'result.' or 'args.': {source}",
                 )
         return self
 
@@ -87,11 +89,11 @@ _READS = (
 )
 _PLANS = ("todo_create", "todo_list", "todo_get", "todo_modify", "enter_plan_mode", "exit_plan_mode", "switch_mode")
 _MEMORY_WRITES = ("write_memory", "edit_memory", "coding_memory_write", "coding_memory_edit")
-_UNDO_TOOLS = ("list_undo_operations", "undo_operations")
+_REVERT_TOOLS = ("list_revertible_operations", "revert_operations")
 
-UNTRACKED_TOOLS = frozenset({*_READS, *_PLANS, *_MEMORY_WRITES, *_UNDO_TOOLS})
+UNTRACKED_TOOLS = frozenset({*_READS, *_PLANS, *_MEMORY_WRITES, *_REVERT_TOOLS})
 """Tools whose calls are not scanned or listed: they read, plan in the session state, write memory,
-which is kept on purpose and whose directories stay out of the scans, or undo, which records itself."""
+which is kept on purpose and whose directories stay out of the scans, or revert, which records itself."""
 
 BUILTIN_DECLARATIONS: dict[str, EffectDeclaration] = {
     # Workspace files: the scans around the call find the changes.
@@ -99,7 +101,7 @@ BUILTIN_DECLARATIONS: dict[str, EffectDeclaration] = {
     **{name: _NONE for name in (*_READS, *_PLANS)},
     **{name: _RETAINED for name in _MEMORY_WRITES},
     "cron_create_job": EffectDeclaration(
-        category=EffectCategory.REVERSIBLE, undo_tool="cron_delete_job", undo_args={"job_id": "result.id"},
+        category=EffectCategory.REVERSIBLE, revert_tool="cron_delete_job", revert_args={"job_id": "result.id"},
     ),
 }
 """Built-in harness tools. Shell and code execution are declared per call, see below."""
@@ -225,8 +227,8 @@ class DeclarationTable:
             return CallDeclaration(EffectDeclaration(category=EffectCategory.NONE))
         if declared == EffectCategory.REVERSIBLE.value:
             return CallDeclaration(EffectDeclaration(
-                category=EffectCategory.REVERSIBLE, undo_tool=SHELL_TOOL,
-                undo_args={"command": f"args.{REVERSE_COMMAND_ARG}"},
+                category=EffectCategory.REVERSIBLE, revert_tool=SHELL_TOOL,
+                revert_args={"command": f"args.{REVERSE_COMMAND_ARG}"},
             ))
         if declared == EffectCategory.IRREVERSIBLE.value:
             return CallDeclaration(IRREVERSIBLE)
@@ -239,8 +241,8 @@ def declaration_schema(language: str) -> dict[str, dict[str, Any]]:
         texts = (
             "What this call leaves OUTSIDE the workspace. Take the first that fits. "
             "1) 'none': it only reads; or it only changes the workspace (its files, git commits, dependencies in "
-            "its .venv or node_modules); or it only changes local files you list in external_paths. Undo "
-            "restores all of these by itself: do not pick 'reversible' just because the change could be undone. "
+            "its .venv or node_modules); or it only changes local files you list in external_paths. Revert "
+            "restores all of these by itself: do not pick 'reversible' just because the change could be reverted. "
             "2) 'reversible': it CREATES a separate thing, locally or remotely (a container, a namespace, a cloud "
             "resource, a remote repository, a scheduled job), and reverse_command deletes it. "
             "3) 'irreversible': anything else, such as sending, pushing (git push), publishing, deploying, or "
@@ -249,7 +251,7 @@ def declaration_schema(language: str) -> dict[str, dict[str, Any]]:
             "created, for example `docker rm -f db` for `docker run -d --name db postgres`, or "
             "`gh repo delete x --yes` for `gh repo create x`.",
             "Paths on this machine OUTSIDE the workspace that this call writes, appends to, copies to or deletes, "
-            "for example ~/.zshrc or ~/.config/app/. They are backed up before the call and put back on undo, "
+            "for example ~/.zshrc or ~/.config/app/. They are backed up before the call and put back on revert, "
             "so a call that only changes them is 'none' and needs no reverse_command. Empty if none.",
         )
     else:
@@ -306,10 +308,10 @@ def result_data(result: Any) -> Any:
     return data if data is not None else result
 
 
-def build_undo_args(declaration: EffectDeclaration, args: dict[str, Any], result: Any) -> dict[str, Any] | None:
-    """Arguments for the undo tool, or ``None`` when a declared source is missing."""
-    resolved = dict(declaration.undo_constants)
-    for name, source in declaration.undo_args.items():
+def build_revert_args(declaration: EffectDeclaration, args: dict[str, Any], result: Any) -> dict[str, Any] | None:
+    """Arguments for the revert tool, or ``None`` when a declared source is missing."""
+    resolved = dict(declaration.revert_constants)
+    for name, source in declaration.revert_args.items():
         root, _, rest = source.partition(".")
         value = _lookup(result_data(result) if root == "result" else args, rest.split("."))
         if value is None:

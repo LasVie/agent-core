@@ -19,7 +19,7 @@ from enum import Enum
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import build_error
-from openjiuwen.harness.undo.models import SCHEMA_VERSION
+from openjiuwen.harness.revert.models import SCHEMA_VERSION
 
 FULL_EVERY = 50
 """Store a full manifest after this many deltas."""

@@ -147,7 +147,7 @@ class ObjectStore:
 
     def materialize(self, digest: str, dst: Path, mode: int) -> None:
         """Atomically replace ``dst`` with the stored content and permission bits."""
-        tmp = dst.parent / f".{dst.name}.undo-{uuid.uuid4().hex[:8]}"
+        tmp = dst.parent / f".{dst.name}.revert-{uuid.uuid4().hex[:8]}"
         try:
             if not (self._clones and clone_file(self.path(digest), tmp)):
                 shutil.copyfile(self.path(digest), tmp)

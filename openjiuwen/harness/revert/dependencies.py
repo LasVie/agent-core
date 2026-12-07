@@ -4,7 +4,7 @@
 
 Dependency directories stay out of the workspace scans. Instead each tool call
 that changes an environment records the environment's package list before it,
-and undoing the call installs and uninstalls until the environment holds that
+and reverting the call installs and uninstalls until the environment holds that
 list again.
 
 Two kinds of environment are read straight from disk, without running a package
@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
 
-from openjiuwen.harness.undo.effects import simple_commands, split_program
+from openjiuwen.harness.revert.effects import simple_commands, split_program
 
 _RUN_TIMEOUT_S = 600
 _LIST_TIMEOUT_S = 60
@@ -289,7 +289,7 @@ def _conda_program() -> str | None:
 
 
 def restore_problem(path: Path) -> str | None:
-    """Why the environment at ``path`` cannot be restored, known before an undo is confirmed; ``None`` if it can."""
+    """Why the environment at ``path`` cannot be restored, known before a revert is confirmed; ``None`` if it can."""
     kind = env_kind(path)
     if kind == "conda":
         return None if _conda_program() else "neither conda nor mamba is available"
@@ -511,7 +511,7 @@ def list_global(manager: str) -> Packages | None:
     return None
 
 
-def _conda_undo(prefix: str, before: Packages, after: Packages) -> tuple[str | None, list[str]]:
+def _conda_revert(prefix: str, before: Packages, after: Packages) -> tuple[str | None, list[str]]:
     """Back to the revision before the command; an environment it created is removed."""
     program = "conda" if shutil.which("conda") or not shutil.which("mamba") else "mamba"
     had, has = CONDA_REVISION in before, CONDA_REVISION in after
@@ -527,10 +527,10 @@ def _conda_undo(prefix: str, before: Packages, after: Packages) -> tuple[str | N
     return shlex.join([program, "install", "-p", prefix, "--revision", before[CONDA_REVISION], "-y"]), []
 
 
-def global_undo(manager: str, before: Packages, after: Packages) -> tuple[str | None, list[str]]:
+def global_revert(manager: str, before: Packages, after: Packages) -> tuple[str | None, list[str]]:
     """A shell command reversing what changed between ``before`` and ``after``, and what it cannot reverse."""
     if manager.startswith("conda:"):
-        return _conda_undo(manager[len("conda:"):], before, after)
+        return _conda_revert(manager[len("conda:"):], before, after)
     added = sorted(set(after) - set(before))
     removed = sorted(set(before) - set(after))
     changed = sorted(n for n in set(before) & set(after) if before[n] != after[n])

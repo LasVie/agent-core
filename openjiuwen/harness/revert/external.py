@@ -7,7 +7,7 @@ call each path is backed up: file content goes to the object store and the list
 of entries to the call's operation record; a path that does not exist is recorded
 as absent. Right after the call the path is recorded again, by content only.
 
-Undoing the call puts a path back as it was before the call, or deletes it when it
+Reverting the call puts a path back as it was before the call, or deletes it when it
 was absent. If the path no longer holds what the call left, someone changed it
 since; the confirmation shows that and the path is only overwritten when the person
 asks. A path that is too large or unreadable is not backed up and cannot be put
@@ -20,10 +20,10 @@ import os
 import stat
 from pathlib import Path
 
-from openjiuwen.harness.undo.manifest import Entry, EntryKind, Manifest
-from openjiuwen.harness.undo.models import EffectOutcome, PathBackup
-from openjiuwen.harness.undo.objects import ObjectStore, hash_file
-from openjiuwen.harness.undo.workspace import WorkspaceSnapshot, changed_paths
+from openjiuwen.harness.revert.manifest import Entry, EntryKind, Manifest
+from openjiuwen.harness.revert.models import EffectOutcome, PathBackup
+from openjiuwen.harness.revert.objects import ObjectStore, hash_file
+from openjiuwen.harness.revert.workspace import WorkspaceSnapshot, changed_paths
 
 MAX_ENTRIES = 10_000
 """Most entries backed up under one declared path; a larger directory is not backed up."""
@@ -124,7 +124,7 @@ def back_up_paths(
         if path in workspace_root.parents:
             backups.append(PathBackup(path=str(path), error="it holds the workspace"))
         elif path == storage_dir or storage_dir in path.parents or path in storage_dir.parents:
-            backups.append(PathBackup(path=str(path), error="it overlaps the undo storage"))
+            backups.append(PathBackup(path=str(path), error="it overlaps the revert storage"))
         else:
             entries, error = capture(path, objects, size_cap)
             backups.append(PathBackup(path=str(path), before=_lists(entries), error=error))
@@ -160,7 +160,7 @@ def put_back(backup: PathBackup, objects: ObjectStore, *, check_after: bool) -> 
     if error is not None:
         return EffectOutcome.FAILED, error
     if _same(current, before):
-        return EffectOutcome.UNDONE, ""
+        return EffectOutcome.REVERTED, ""
     if check_after and not _same(current, _entries(backup.after)):
         return EffectOutcome.KEPT, "it changed again after the agent's call, so it was left as it is"
     wanted = {rel: entry for rel, (_now, entry) in
@@ -174,7 +174,7 @@ def put_back(backup: PathBackup, objects: ObjectStore, *, check_after: bool) -> 
                 report.failed.append(rel)
     restored, error = capture(path, None, None, max_entries=None)
     if error is None and _same(restored, before):
-        return EffectOutcome.UNDONE, ""
+        return EffectOutcome.REVERTED, ""
     if report.unrecoverable:
         return EffectOutcome.FAILED, f"the backup of {', '.join(report.unrecoverable[:5])} is missing"
     failed = ", ".join(sorted(set(report.failed))[:5]) or error or str(path)

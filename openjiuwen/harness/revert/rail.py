@@ -1,11 +1,11 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""UndoRail: the DeepAgent side of tool undo.
+"""RevertRail: the DeepAgent side of tool revert.
 
 Hooks and where they run (see ``rails/AGENTS.md`` for the routing):
 
 - ``BEFORE_INVOKE`` (outer DeepAgent): hold the workspace for the session, number
-  the round, give the model the notes of undos done since the last round, start
+  the round, give the model the notes of reverts done since the last round, start
   the session's first workspace scan. Runs first in its chain, so the model sees
   the notes in this round. A failure stops the round (``AbortError``).
 - ``BEFORE_TOOL_CALL`` (inner ReAct): scan and record the intent of a call that may
@@ -13,7 +13,7 @@ Hooks and where they run (see ``rails/AGENTS.md`` for the routing):
   whether the call runs.
 - ``AFTER_TOOL_CALL`` / ``ON_TOOL_EXCEPTION`` (inner ReAct): scan again and record
   what the call changed. Runs first, before other rails rewrite the result.
-- ``AFTER_INVOKE`` (outer DeepAgent): publish the round's undo list.
+- ``AFTER_INVOKE`` (outer DeepAgent): publish the round's revert list.
 
 The workspace and sys_operation are injected before ``init``. A sandboxed
 sys_operation means the workspace is not on this machine, so its files are not
@@ -35,10 +35,10 @@ from openjiuwen.harness.rails.base import DeepAgentRail
 if TYPE_CHECKING:
     from openjiuwen.core.sys_operation import SysOperation
     from openjiuwen.harness.deep_agent import DeepAgent
-    from openjiuwen.harness.undo.manager import UndoManager
+    from openjiuwen.harness.revert.manager import RevertManager
     from openjiuwen.harness.workspace.workspace import Workspace
 
-# Give pending undo notes before any other rail's BEFORE_INVOKE reads the context.
+# Give pending revert notes before any other rail's BEFORE_INVOKE reads the context.
 _ROUND_PRIORITY = 10_000
 # Read a tool's outcome before any other rail rewrites it.
 _OUTCOME_PRIORITY = 1_000_000
@@ -46,13 +46,13 @@ _OUTCOME_PRIORITY = 1_000_000
 _KEPT_NODES = ("memory", "coding_memory")
 
 
-class UndoRail(DeepAgentRail):
+class RevertRail(DeepAgentRail):
     """Records what every tool call changes, round by round."""
 
     # Lowest tier: the intent is recorded after every other rail decided the call runs.
     priority = 1
 
-    def __init__(self, manager: "UndoManager"):
+    def __init__(self, manager: "RevertManager"):
         super().__init__()
         self._manager = manager
         self._deep_agent: "DeepAgent | None" = None
@@ -67,16 +67,18 @@ class UndoRail(DeepAgentRail):
 
     @property
     def deep_agent(self) -> "DeepAgent | None":
-        """The agent this rail is mounted on; its tools run undo commands."""
+        """The agent this rail is mounted on; its tools run revert commands."""
         return self._deep_agent
 
     def init(self, agent) -> None:
         self._deep_agent = agent
         if self._manager.model_tool and not self._tools:
-            from openjiuwen.harness.undo.tool import ListUndoOperationsTool, UndoOperationsTool
+            from openjiuwen.harness.revert.tool import ListRevertibleOperationsTool, RevertOperationsTool
 
             language = getattr(getattr(agent, "system_prompt_builder", None), "language", "cn")
-            self._tools = [ListUndoOperationsTool(self._manager, language), UndoOperationsTool(self._manager, language)]
+            self._tools = [
+                ListRevertibleOperationsTool(self._manager, language), RevertOperationsTool(self._manager, language),
+            ]
             for tool in self._tools:
                 agent.ability_manager.add_ability(tool.card, tool)
         self._manager.prepare_agent(agent)
@@ -121,7 +123,7 @@ class UndoRail(DeepAgentRail):
             await self._manager.begin_round(ctx.session, self._deep_agent, getattr(ctx.inputs, "query", None))
         except Exception as exc:  # Plain callback errors are only logged; abort to stop the round.
             error = exc if isinstance(exc, BaseError) else build_error(
-                StatusCode.DEEPAGENT_RUNTIME_ERROR, cause=exc, error_msg=f"undo round start failed: {exc}",
+                StatusCode.DEEPAGENT_RUNTIME_ERROR, cause=exc, error_msg=f"revert round start failed: {exc}",
             )
             raise AbortError(reason=str(error), cause=error) from exc
 

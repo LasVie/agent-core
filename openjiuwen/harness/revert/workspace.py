@@ -3,7 +3,7 @@
 """Scan a workspace into a manifest, compare two scans, and put chosen paths back.
 
 A tool call's file changes are the difference between the scan before it and the
-scan after it. Undoing the call writes each changed path back to its entry in the
+scan after it. Reverting the call writes each changed path back to its entry in the
 scan before, or deletes it when it did not exist then.
 
 Three kinds of directory stay out of the scans:
@@ -30,9 +30,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from openjiuwen.core.common.logging import logger
-from openjiuwen.harness.undo.dependencies import is_conda_env
-from openjiuwen.harness.undo.manifest import Entry, EntryKind, Manifest
-from openjiuwen.harness.undo.objects import ObjectStore
+from openjiuwen.harness.revert.dependencies import is_conda_env
+from openjiuwen.harness.revert.manifest import Entry, EntryKind, Manifest
+from openjiuwen.harness.revert.objects import ObjectStore
 
 DEFAULT_DEPENDENCY_DIRS = frozenset({"node_modules", ".venv", "venv", ".tox"})
 DEFAULT_BUILD_OUTPUT_DIRS = frozenset({"dist", "build", "target", ".next"})
@@ -154,7 +154,7 @@ class WorkspaceSnapshot:
         except FileNotFoundError:
             return None
         except OSError:
-            logger.warning("undo: cannot read %s; its content is not stored", rel)
+            logger.warning("revert: cannot read %s; its content is not stored", rel)
             digest = None
         kind = EntryKind.FILE if digest is not None else EntryKind.SKIPPED
         return Entry(kind, digest, st.st_size, st.st_mtime_ns, st.st_ino, st.st_mode)
@@ -213,7 +213,7 @@ class WorkspaceSnapshot:
                 self.objects.materialize(entry.digest, full, entry.mode)
             return True
         except OSError:
-            logger.warning("undo: failed to write back %s", path, exc_info=True)
+            logger.warning("revert: failed to write back %s", path, exc_info=True)
             return False
 
     def _remove(self, path: str, report: ApplyReport) -> None:
@@ -227,5 +227,5 @@ class WorkspaceSnapshot:
         except OSError:
             if full.is_dir() and any(full.iterdir()):
                 return  # Something the call did not create still lives there.
-            logger.warning("undo: failed to remove %s", path, exc_info=True)
+            logger.warning("revert: failed to remove %s", path, exc_info=True)
             report.failed.append(path)
