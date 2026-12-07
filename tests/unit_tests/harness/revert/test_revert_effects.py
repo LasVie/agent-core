@@ -15,8 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from openjiuwen.harness.revert import EffectOutcome, RevertStatus
-from openjiuwen.harness.revert.dependencies import list_packages
+from openjiuwen.harness.revert import EffectOutcome, RevertApproval, RevertStatus
+from openjiuwen.harness.revert.dependencies import list_packages, restore_packages
 from openjiuwen.harness.revert.processes import _alive
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.harness.revert.support import (  # noqa: F401
@@ -25,6 +25,7 @@ from tests.unit_tests.harness.revert.support import (  # noqa: F401
     manager,
     model,
     ops,
+    rounds_of,
     runner,
     script,
     revert,
@@ -66,12 +67,12 @@ case "$cmd" in
       n="${s%@*}"; v="${s##*@}"; [ "$n" = "$s" ] && v="1.0.0"
       if [ $global = 1 ]; then echo "$v" > "$G/$n"
       else mkdir -p "node_modules/$n"; printf '{"name":"%s","version":"%s"}' "$n" "$v" > "node_modules/$n/package.json"; fi
-    done; exit 0 ;;
+    done; [ $global = 1 ] || printf '{"packages":{}}' > node_modules/.package-lock.json; exit 0 ;;
   uninstall|remove|rm)
     for a in "$@"; do case "$a" in -g|--global) global=1 ;; esac; done
     for a in "$@"; do case "$a" in -*) continue ;; esac
       if [ $global = 1 ]; then rm -f "$G/$a"; else rm -rf "node_modules/$a"; fi
-    done; exit 0 ;;
+    done; [ $global = 1 ] || printf '{"packages":{}}' > node_modules/.package-lock.json; exit 0 ;;
 esac
 exit 1
 """
@@ -203,10 +204,86 @@ async def test_a_package_install_in_the_workspace_environment_is_reverted(tmp_pa
         await run(agent(ws, um), "install", "s1")
     assert list_packages(ws / ".venv") == {"bar": "2.0", "foo": "1.1"}
     [view] = (await ops(um)).values()
-    assert view.files == [] and view.revert == ["restore the packages of .venv"]
+    assert view.files == [] and view.revert == ["restore the packages of .venv: uninstall bar 2.0, foo 1.1 → 1.0"]
 
     _, result = await revert(um, [1])
     assert result.status == RevertStatus.COMPLETED and list_packages(ws / ".venv") == {"foo": "1.0"}
+
+
+@pytest.mark.asyncio
+async def test_reverting_an_upgrade_leaves_a_later_independent_install(tmp_path, runner):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _venv(ws, {"foo": "1.0"})
+    um = manager(tmp_path)
+    pip = ".venv/bin/python -m pip install"
+    steps = [
+        [bash("printf 'id\\n1\\n' > 订单.csv", "c1")],
+        [bash(f"{pip} foo==1.1", "c2")],
+        [bash("printf '2\\n' >> 订单.csv && printf 'sku\\n' > 备货单.csv", "c3")],
+        [bash(f"{pip} bar==2.0", "c4")],
+        [bash("printf 'a\\n' >> 备货单.csv", "c5")],
+    ]
+    llm = model()
+    rounds_of(llm, *steps)
+    ag = agent(ws, um)
+    with scripted(llm):
+        for number in range(1, 6):
+            await run(ag, f"step {number}", "s1")
+    assert list_packages(ws / ".venv") == {"bar": "2.0", "foo": "1.1"}
+
+    files_first = await um.plan_revert("s1", [1])
+    assert [op.op_id for op in files_first.operations] == [5, 3, 1], "the file rule still takes later edits along"
+    await um.decline_revert(files_first.plan_id)
+
+    plan = await um.plan_revert("s1", [2])
+    assert [op.op_id for op in plan.operations] == [2], "the later install of bar is not taken along"
+    [action] = plan.operations[0].actions
+    assert (action.target, action.detail) == (".venv", "foo 1.1 → 1.0"), "the plan names what it puts back"
+    result = await um.apply_revert(RevertApproval(plan_id=plan.plan_id))
+    assert result.status == RevertStatus.COMPLETED
+    assert list_packages(ws / ".venv") == {"bar": "2.0", "foo": "1.0"}, "only what #2 changed is put back"
+    assert "foo 1.1 → 1.0" in result.note and "bar" not in result.note, "the model is told which packages went back"
+    by_id = {view.op_id: view for round_view in await um.list_rounds("s1") for view in round_view.operations}
+    assert by_id[2].reverted_by is not None and by_id[4].reverted_by is None and by_id[4].revertible
+
+    _, result = await revert(um, [4])
+    assert result.status == RevertStatus.COMPLETED and list_packages(ws / ".venv") == {"foo": "1.0"}
+
+
+@pytest.mark.asyncio
+async def test_reverting_an_npm_upgrade_leaves_a_later_independent_install(tmp_path, runner, monkeypatch):
+    ws, bin_dir = tmp_path / "ws", tmp_path / "bin"
+    (ws / "node_modules/left-pad").mkdir(parents=True)
+    (ws / "package.json").write_text('{"name": "shop"}')
+    (ws / "node_modules/left-pad/package.json").write_text('{"name": "left-pad", "version": "1.0.0"}')
+    script(bin_dir / "npm", FAKE_NPM)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    um = manager(tmp_path)
+    llm = model()
+    rounds_of(llm, [bash("npm install --no-save left-pad@1.1.0", "c1")],
+              [bash("npm install --no-save is-odd@3.0.0", "c2")])
+    ag = agent(ws, um)
+    with scripted(llm):
+        await run(ag, "upgrade", "s1")
+        await run(ag, "add", "s1")
+
+    plan = await um.plan_revert("s1", [1])
+    assert [op.op_id for op in plan.operations] == [1]
+    assert [a.detail for a in plan.operations[0].actions] == ["left-pad 1.1.0 → 1.0.0"]
+    _, result = await revert(um, [1])
+    assert result.status == RevertStatus.COMPLETED
+    assert list_packages(ws / "node_modules") == {"is-odd": "3.0.0", "left-pad": "1.0.0"}
+
+
+def test_a_package_manager_that_claims_success_without_the_change_is_caught(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _venv(ws, {"foo": "1.1", "bar": "2.0"})
+    script(ws / ".venv/bin/python", "#!/bin/sh\nexit 0\n")  # Answers every pip command with success, changes nothing.
+    error = restore_packages(ws, ".venv", {"foo": "1.0", "baz": None})
+    assert error is not None and "install foo==1.0" in error, "success is checked against the environment"
+    assert restore_packages(ws, ".venv", {"bar": "2.0"}) is None, "a package already as it was needs no command"
 
 
 @pytest.mark.asyncio
