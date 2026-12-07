@@ -338,9 +338,11 @@ class RevertManager:
 
     def _view(self, session_id: str, record: OperationRecord) -> OperationView:
         reasons = self._blockers(session_id, record)
+        interrupted = record.status == OpStatus.INTENDED and (session_id, record.op_id) not in self._inflight
         return OperationView(
             op_id=record.op_id, round=record.round, tool_name=record.tool_name, args_summary=record.args_summary,
             status=record.status, revertible=not reasons and record.reverted_by is None, reason="; ".join(reasons),
+            interrupted=interrupted,
             reverted_by=record.reverted_by, revert_of=record.revert_of, initiator=record.initiator,
             files=[c.key for c in record.changes if c.kind == ChangeKind.PATH],
             revert=planning.summary(record),
@@ -716,6 +718,8 @@ class RevertManager:
         if session_id not in self._running:
             return
         self._running.discard(session_id)
+        # A call still without an outcome was cancelled with its round: its after-call hooks never ran.
+        self._inflight = {key for key in self._inflight if key[0] != session_id}
         store = self._revert_store()
         number = await store.current_round(session_id)
         record = await store.get_round(session_id, number)

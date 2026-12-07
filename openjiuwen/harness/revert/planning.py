@@ -22,6 +22,9 @@ from openjiuwen.harness.revert.models import Change, ChangeKind, OperationRecord
 Obj = tuple[ChangeKind, str]
 
 FINAL_REVERT = "it is a revert; a revert cannot be reverted"
+INTERRUPTED = (
+    "it was interrupted before its outcome was recorded; what it changed is unknown, so it cannot be reverted safely"
+)
 
 
 def objects(record: OperationRecord) -> set[Obj]:
@@ -49,9 +52,15 @@ def related(left: Obj, right: Obj) -> bool:
 
 
 def listed(record: OperationRecord) -> bool:
-    """Whether the operation appears in the revert list: it changed something or acts outside the workspace."""
+    """Whether the operation appears in the revert list.
+
+    It changed something, acts outside the workspace, or has no outcome yet. A call
+    without an outcome is running or was interrupted; it may have changed things that
+    no scan recorded, so it is listed rather than taken for a call that changed nothing.
+    """
     return bool(
-        record.changes or record.revert_of or record.generated_revert or record.generated_cannot
+        record.status == OpStatus.INTENDED
+        or record.changes or record.revert_of or record.generated_revert or record.generated_cannot
         or record.pid is not None or record.external_backups
         or record.category in (EffectCategory.REVERSIBLE, EffectCategory.IRREVERSIBLE)
     )
@@ -66,7 +75,7 @@ def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda
         return [FINAL_REVERT]
     reasons: list[str] = []
     if record.status == OpStatus.INTENDED:
-        reasons.append("its outcome is unknown: the process stopped before the call finished")
+        reasons.append(INTERRUPTED)
     if record.category == EffectCategory.IRREVERSIBLE:
         reasons.append(record.detail or "it acts outside the workspace in a way that cannot be reverted")
     elif record.category == EffectCategory.REVERSIBLE and not record.revert_args:

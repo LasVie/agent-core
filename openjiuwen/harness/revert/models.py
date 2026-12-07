@@ -25,7 +25,8 @@ SCHEMA_VERSION = 1
 
 class OpStatus(str, Enum):
     INTENDED = "intended"
-    """Recorded before the call; no outcome yet. Read as unknown once its process is gone."""
+    """Recorded before the call; no outcome yet. Once the call no longer runs (its round ended, or its
+    process is gone) the call was interrupted and what it changed is unknown."""
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     """The tool raised or reported failure. What it changed before failing is still recorded."""
@@ -145,6 +146,9 @@ class OperationView(BaseModel):
     revertible: bool
     reason: str = ""
     """Why it cannot be reverted, when ``revertible`` is false."""
+    interrupted: bool = False
+    """It stopped before its outcome was recorded, so what it changed is unknown and it is not reverted.
+    A call still running also has no outcome, but is not interrupted."""
     reverted_by: int | None = None
     revert_of: list[int] = Field(default_factory=list)
     initiator: Initiator | None = None
