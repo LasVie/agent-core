@@ -1,17 +1,17 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""MCP tools follow their server's hints; undo commands pass the permission policy again."""
+"""MCP tools follow their server's hints; revert commands pass the permission policy again."""
 from __future__ import annotations
 
 import json
 
 import pytest
 
-from openjiuwen.harness.undo import EffectCategory, EffectDeclaration, EffectOutcome, UndoStatus
+from openjiuwen.harness.revert import EffectCategory, EffectDeclaration, EffectOutcome, RevertStatus
 from tests.unit_tests.core.foundation.tool.mcp.test_tool_annotations import notes_server_config
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.fixtures.mock_llm import create_tool_call_response
-from tests.unit_tests.harness.undo.support import agent, bash, manager, model, ops, runner, undo  # noqa: F401
+from tests.unit_tests.harness.revert.support import agent, bash, manager, model, ops, runner, revert  # noqa: F401
 
 
 async def _take_notes(tmp_path, declarations=None):
@@ -32,7 +32,7 @@ async def _take_notes(tmp_path, declarations=None):
 async def test_an_mcp_tool_follows_its_servers_read_only_hint(tmp_path, runner):
     listed = await _take_notes(tmp_path)
     [(summary, view)] = listed.items()
-    assert view.tool_name == "mcp_notes_write" and not view.undoable, "the read-only lookup is not listed"
+    assert view.tool_name == "mcp_notes_write" and not view.revertible, "the read-only lookup is not listed"
     assert "does not mark read-only" in view.reason
 
 
@@ -43,7 +43,7 @@ async def test_a_host_declaration_overrides_the_servers_hint(tmp_path, runner):
 
 
 @pytest.mark.asyncio
-async def test_an_undo_command_the_permission_policy_denies_is_not_run(tmp_path, runner):
+async def test_a_revert_command_the_permission_policy_denies_is_not_run(tmp_path, runner):
     ws = tmp_path / "ws"
     ws.mkdir()
     um = manager(tmp_path)
@@ -53,7 +53,7 @@ async def test_an_undo_command_the_permission_policy_denies_is_not_run(tmp_path,
         await run(agent(ws, um, permissions=permissions), "make a cache", "s1")
     (ws / "cache" / "mine.txt").write_text("kept")
 
-    _, result = await undo(um, [1])
+    _, result = await revert(um, [1])
     [command] = [a for a in result.operations[0].actions if a.kind.value == "command"]
     assert command.outcome == EffectOutcome.FAILED and "permission policy" in command.message
-    assert (ws / "cache").is_dir() and result.status == UndoStatus.PARTIAL
+    assert (ws / "cache").is_dir() and result.status == RevertStatus.PARTIAL

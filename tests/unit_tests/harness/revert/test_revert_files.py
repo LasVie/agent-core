@@ -1,6 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Workspace files: what each call changed, undo, take-along, later edits, final undos, restarts (V-01–V-06, V-09, V-12, V-16).
+"""Workspace files: what each call changed, revert, take-along, later edits, final reverts, restarts (V-01–V-06, V-09, V-12, V-16).
 
 The example of the design: round 3 "make the report" runs ``gen.py``, which
 creates report.md and changes data/a.csv; hello.txt is changed in two rounds.
@@ -14,10 +14,10 @@ import pytest
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.store.kv.in_memory_kv_store import InMemoryKVStore
 from openjiuwen.core.foundation.tool import Tool, ToolCard
-from openjiuwen.harness.undo import OpStatus, UndoApproval, UndoStatus
+from openjiuwen.harness.revert import OpStatus, RevertApproval, RevertStatus
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.fixtures.mock_llm import create_tool_call_response
-from tests.unit_tests.harness.undo.support import (  # noqa: F401
+from tests.unit_tests.harness.revert.support import (  # noqa: F401
     agent,
     bash,
     calls,
@@ -27,7 +27,7 @@ from tests.unit_tests.harness.undo.support import (  # noqa: F401
     ops,
     rounds_of,
     runner,
-    undo,
+    revert,
 )
 
 GEN = "python3 -c \"open('report.md','w').write('report'); open('data/a.csv','w').write('B')\""
@@ -59,14 +59,14 @@ async def test_a_round_lists_each_call_that_changed_something(tmp_path, runner):
     by_command = {op.args_summary: op for op in round_view.operations}
     assert set(by_command) == {GEN, "git push origin main"}, "reads and calls that changed nothing are not listed"
     gen = by_command[GEN]
-    assert gen.undoable and gen.files == ["data/a.csv", "report.md"]
-    assert gen.undo == ["write back data/a.csv", "delete report.md"]
+    assert gen.revertible and gen.files == ["data/a.csv", "report.md"]
+    assert gen.revert == ["write back data/a.csv", "delete report.md"]
     push = by_command["git push origin main"]
-    assert not push.undoable and "git push" in push.reason, "an outward command is listed greyed with its reason"
+    assert not push.revertible and "git push" in push.reason, "an outward command is listed greyed with its reason"
 
 
 @pytest.mark.asyncio
-async def test_undo_puts_the_files_back_and_tells_the_model_next_round(tmp_path, runner):
+async def test_revert_puts_the_files_back_and_tells_the_model_next_round(tmp_path, runner):
     ws = _workspace(tmp_path)
     um = manager(tmp_path)
     ag = agent(ws, um)
@@ -74,19 +74,19 @@ async def test_undo_puts_the_files_back_and_tells_the_model_next_round(tmp_path,
     rounds_of(llm, [bash(GEN, "c1")], [])
     with scripted(llm):
         await run(ag, "make the report", "s1")
-        before_undo = len(messages_seen(llm))
-        _, result = await undo(um, [1])
+        before_revert = len(messages_seen(llm))
+        _, result = await revert(um, [1])
         await run(ag, "what is in a.csv?", "s1")
 
-    assert result.status == UndoStatus.COMPLETED
+    assert result.status == RevertStatus.COMPLETED
     assert not (ws / "report.md").exists() and (ws / "data/a.csv").read_text() == "A"
     seen = messages_seen(llm)
-    notes = [text for text in seen if text.startswith(("[撤销]", "[Undo]"))]
+    notes = [text for text in seen if text.startswith(("[撤销]", "[Revert]"))]
     assert len(notes) == 1 and "#1" in notes[0] and "report.md" in notes[0]
-    assert seen.index(notes[0]) > before_undo - 1, "the note reaches the model in the next round"
+    assert seen.index(notes[0]) > before_revert - 1, "the note reaches the model in the next round"
     assert "make the report" in seen, "the conversation itself is kept: only a note is added"
     listed = await ops(um)
-    assert listed[GEN].undone_by == 2 and listed["#1"].undo_of == [1], "the undo is an operation of its own"
+    assert listed[GEN].reverted_by == 2 and listed["#1"].revert_of == [1], "the revert is an operation of its own"
 
 
 @pytest.mark.asyncio
@@ -101,15 +101,15 @@ async def test_changes_by_a_script_or_an_in_place_edit_are_found(tmp_path, runne
         listed = await ops(um)
         assert listed[script].files == ["data/a.csv", "out", "out/deep", "out/deep/f1.txt", "out/deep/f2.txt",
                                         "out/deep/f3.txt"]
-        _, result = await undo(um, [1, 2])
+        _, result = await revert(um, [1, 2])
 
-    assert result.status == UndoStatus.COMPLETED
+    assert result.status == RevertStatus.COMPLETED
     assert (ws / "hello.txt").read_text() == "hello" and (ws / "data/a.csv").read_text() == "A"
     assert not (ws / "out").exists(), "directories the call created are removed too"
 
 
 @pytest.mark.asyncio
-async def test_undoing_an_older_change_takes_the_later_ones_on_the_same_file_along(tmp_path, runner):
+async def test_reverting_an_older_change_takes_the_later_ones_on_the_same_file_along(tmp_path, runner):
     ws = _workspace(tmp_path)
     um = manager(tmp_path)
     ag = agent(ws, um)
@@ -119,11 +119,11 @@ async def test_undoing_an_older_change_takes_the_later_ones_on_the_same_file_alo
     with scripted(llm):
         for query in ("round 1", "round 2", "round 3"):
             await run(ag, query, "s1")
-        plan = await um.plan_undo("s1", [1])
-        result = await um.apply_undo(UndoApproval(plan_id=plan.plan_id))
+        plan = await um.plan_revert("s1", [1])
+        result = await um.apply_revert(RevertApproval(plan_id=plan.plan_id))
 
     assert [(op.op_id, op.pulled_in) for op in plan.operations] == [(2, True), (1, False)], "newest first"
-    assert result.status == UndoStatus.COMPLETED
+    assert result.status == RevertStatus.COMPLETED
     assert (ws / "hello.txt").read_text() == "hello"
     assert (ws / "other.txt").read_text() == "x", "an operation on another file stays"
 
@@ -138,20 +138,20 @@ async def test_a_file_the_person_changed_afterwards_is_kept_unless_included(tmp_
     with scripted(llm):
         await run(ag, "make the report", "s1")
         (ws / "data/a.csv").write_text("B plus my edit")
-        plan, result = await undo(um, [1])
+        plan, result = await revert(um, [1])
         assert plan.changed_after == ["data/a.csv"]
         assert (ws / "data/a.csv").read_text() == "B plus my edit" and not (ws / "report.md").exists()
         [kept] = [a for a in result.operations[0].actions if a.target == "data/a.csv"]
         assert kept.outcome.value == "kept"
 
-        await run(ag, "change hello", "s1")  # #3; #2 was the undo.
+        await run(ag, "change hello", "s1")  # #3; #2 was the revert.
     (ws / "hello.txt").write_text("world, edited")
-    _, result = await undo(um, [3], include_changed=["hello.txt"])
+    _, result = await revert(um, [3], include_changed=["hello.txt"])
     assert (ws / "hello.txt").read_text() == "hello", "included: overwritten with the content before the agent"
 
 
 @pytest.mark.asyncio
-async def test_a_second_session_in_the_same_workspace_runs_without_undo(tmp_path, runner):
+async def test_a_second_session_in_the_same_workspace_runs_without_revert(tmp_path, runner):
     ws = _workspace(tmp_path)
     um = manager(tmp_path)
     with scripted(model(bash("printf 1 > one.txt", "c1"))):
@@ -168,37 +168,37 @@ async def test_a_second_session_in_the_same_workspace_runs_without_undo(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_an_undo_is_final(tmp_path, runner):
+async def test_a_revert_is_final(tmp_path, runner):
     ws = _workspace(tmp_path)
     um = manager(tmp_path)
     with scripted(model(bash(GEN, "c1"))):
         await run(agent(ws, um), "make the report", "s1")
-    await undo(um, [1])
+    await revert(um, [1])
     assert not (ws / "report.md").exists()
 
     listed = {op.op_id: op for round_view in await um.list_rounds("s1") for op in round_view.operations}
-    assert listed[1].undone_by == 2 and listed[2].undo_of == [1]
-    assert sorted(listed[2].files) == ["data/a.csv", "report.md"], "the list shows what the undo put back"
-    assert not listed[2].undoable and "an undo cannot be undone" in listed[2].reason
-    with pytest.raises(BaseError, match="an undo cannot be undone"):
-        await um.plan_undo("s1", [2])
+    assert listed[1].reverted_by == 2 and listed[2].revert_of == [1]
+    assert sorted(listed[2].files) == ["data/a.csv", "report.md"], "the list shows what the revert put back"
+    assert not listed[2].revertible and "a revert cannot be reverted" in listed[2].reason
+    with pytest.raises(BaseError, match="a revert cannot be reverted"):
+        await um.plan_revert("s1", [2])
     assert not (ws / "report.md").exists() and (ws / "data/a.csv").read_text() == "A"
 
 
 @pytest.mark.asyncio
-async def test_an_earlier_operation_is_undone_without_taking_a_later_undo_along(tmp_path, runner):
+async def test_an_earlier_operation_is_reverted_without_taking_a_later_revert_along(tmp_path, runner):
     ws = _workspace(tmp_path)
     um = manager(tmp_path)
     with scripted(model()) as llm:
         rounds_of(llm, [bash("printf 1 > hello.txt", "c1")], [bash("printf 2 > hello.txt", "c2")])
         await run(agent(ws, um), "first", "s1")
         await run(agent(ws, um), "second", "s1")
-    await undo(um, [2])  # #3 puts back what #1 left.
+    await revert(um, [2])  # #3 puts back what #1 left.
     assert (ws / "hello.txt").read_text() == "1"
 
-    plan, result = await undo(um, [1])
-    assert [op.op_id for op in plan.operations] == [1], "the undo #3 is neither taken along nor run backwards"
-    assert plan.changed_after == [] and result.status == UndoStatus.COMPLETED
+    plan, result = await revert(um, [1])
+    assert [op.op_id for op in plan.operations] == [1], "the revert #3 is neither taken along nor run backwards"
+    assert plan.changed_after == [] and result.status == RevertStatus.COMPLETED
     assert (ws / "hello.txt").read_text() == "hello"
 
 
@@ -215,18 +215,18 @@ async def test_writing_calls_of_one_step_run_one_at_a_time(tmp_path, runner):
     assert listed[slow["command"]].files == ["a.txt"] and listed[fast["command"]].files == ["b.txt"]
 
 
-class _UndoWhileRunning(Tool):
-    """A tool that asks for an undo while its own round runs."""
+class _RevertWhileRunning(Tool):
+    """A tool that asks for a revert while its own round runs."""
 
-    def __init__(self, undo_manager):
-        super().__init__(ToolCard(id="try_undo", name="try_undo", description="try undo",
+    def __init__(self, revert_manager):
+        super().__init__(ToolCard(id="try_revert", name="try_revert", description="try revert",
                                   input_params={"type": "object", "properties": {}}))
-        self.undo_manager = undo_manager
+        self.revert_manager = revert_manager
         self.error = None
 
     async def invoke(self, inputs, **kwargs):
         try:
-            await self.undo_manager.plan_undo("s1", [1])
+            await self.revert_manager.plan_revert("s1", [1])
         except BaseError as exc:
             self.error = str(exc)
         return {"ok": True}
@@ -236,11 +236,11 @@ class _UndoWhileRunning(Tool):
 
 
 @pytest.mark.asyncio
-async def test_a_person_cannot_undo_while_the_round_runs(tmp_path, runner):
+async def test_a_person_cannot_revert_while_the_round_runs(tmp_path, runner):
     ws = _workspace(tmp_path)
     um = manager(tmp_path)
-    probe = _UndoWhileRunning(um)
-    with scripted(model(bash(GEN, "c1"), create_tool_call_response("try_undo", "{}", tool_call_id="c2"))):
+    probe = _RevertWhileRunning(um)
+    with scripted(model(bash(GEN, "c1"), create_tool_call_response("try_revert", "{}", tool_call_id="c2"))):
         await run(agent(ws, um, tools=[probe]), "go", "s1")
     assert probe.error is not None and "running" in probe.error
     assert (ws / "report.md").exists()
@@ -270,17 +270,17 @@ async def test_records_survive_a_restart(tmp_path, runner):
     um = manager(tmp_path, kv_store=kv)
     with scripted(model(bash(GEN, "c1"))):
         await run(agent(ws, um), "make the report", "s1")
-    stale = (await um._undo_store().ops("s1"))[0].model_copy(update={"op_id": 7, "status": OpStatus.INTENDED})
-    await um._undo_store().put_op(stale)  # A call whose process died before it finished.
+    stale = (await um._revert_store().ops("s1"))[0].model_copy(update={"op_id": 7, "status": OpStatus.INTENDED})
+    await um._revert_store().put_op(stale)  # A call whose process died before it finished.
 
     fresh = manager(tmp_path, kv_store=kv)
     agent(ws, fresh)  # Binds the workspace like the host does on start.
     with scripted(model()):
         await run(agent(ws, fresh), "hello again", "s1")
     listed = {op.op_id: op for round_view in await fresh.list_rounds("s1") for op in round_view.operations}
-    assert "outcome is unknown" in listed[7].reason and not listed[7].undoable
-    _, result = await undo(fresh, [1])
-    assert result.status == UndoStatus.COMPLETED and not (ws / "report.md").exists()
+    assert "outcome is unknown" in listed[7].reason and not listed[7].revertible
+    _, result = await revert(fresh, [1])
+    assert result.status == RevertStatus.COMPLETED and not (ws / "report.md").exists()
 
 
 @pytest.mark.asyncio
@@ -307,13 +307,13 @@ async def test_a_plan_whose_files_changed_before_confirmation_is_refused(tmp_pat
     um = manager(tmp_path)
     with scripted(model(bash(GEN, "c1"))):
         await run(agent(ws, um), "make the report", "s1")
-    plan = await um.plan_undo("s1", [1])
+    plan = await um.plan_revert("s1", [1])
     assert plan.changed_after == []
     (ws / "data/a.csv").write_text("edited while the confirmation was open")
 
     with pytest.raises(BaseError, match="changed since it was shown"):
-        await um.apply_undo(UndoApproval(plan_id=plan.plan_id))
+        await um.apply_revert(RevertApproval(plan_id=plan.plan_id))
     assert (ws / "report.md").exists(), "nothing ran"
-    again = await um.plan_undo("s1", [1])
+    again = await um.plan_revert("s1", [1])
     assert again.changed_after == ["data/a.csv"]
 

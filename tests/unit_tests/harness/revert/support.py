@@ -1,6 +1,6 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Shared setup for the tool undo tests: a scripted DeepAgent with a real shell in a temporary workspace."""
+"""Shared setup for the tool revert tests: a scripted DeepAgent with a real shell in a temporary workspace."""
 from __future__ import annotations
 
 import json
@@ -17,7 +17,7 @@ from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 from openjiuwen.core.sys_operation import LocalWorkConfig, OperationMode, SysOperationCard
 from openjiuwen.harness.factory import create_deep_agent
 from openjiuwen.harness.rails import SysOperationRail
-from openjiuwen.harness.undo import UndoApproval, UndoManager
+from openjiuwen.harness.revert import RevertApproval, RevertManager
 from tests.unit_tests.fixtures.deep_agent_interrupts import fake_model
 from tests.unit_tests.fixtures.mock_llm import MockLLMModel, create_text_response, create_tool_call_response
 
@@ -31,21 +31,21 @@ async def runner():
         await Runner.stop()
 
 
-def manager(tmp_path: Path, **kwargs) -> UndoManager:
+def manager(tmp_path: Path, **kwargs) -> RevertManager:
     kwargs.setdefault("kv_store", InMemoryKVStore())
-    return UndoManager(storage_dir=tmp_path / "undo", **kwargs)
+    return RevertManager(storage_dir=tmp_path / "revert", **kwargs)
 
 
-def agent(ws: Path, undo: UndoManager, tools=(), rails=(), **options):
+def agent(ws: Path, revert: RevertManager, tools=(), rails=(), **options):
     card = SysOperationCard(
-        id=f"undo_{uuid.uuid4().hex[:8]}", mode=OperationMode.LOCAL,
+        id=f"revert_{uuid.uuid4().hex[:8]}", mode=OperationMode.LOCAL,
         work_config=LocalWorkConfig(work_dir=str(ws), shell_allowlist=None),
     )
     Runner.resource_mgr.add_sys_operation(card)
     return create_deep_agent(
-        model=fake_model(), card=AgentCard(id=f"undo_{uuid.uuid4().hex[:8]}", name="UndoTest"),
+        model=fake_model(), card=AgentCard(id=f"revert_{uuid.uuid4().hex[:8]}", name="RevertTest"),
         workspace=str(ws), sys_operation=Runner.resource_mgr.get_sys_operation(card.id),
-        rails=[SysOperationRail(), *undo.rails(), *rails], tools=list(tools),
+        rails=[SysOperationRail(), *revert.rails(), *rails], tools=list(tools),
         enable_task_loop=False, max_iterations=10, system_prompt="Follow the scripted model.", **options,
     )
 
@@ -87,15 +87,15 @@ def messages_seen(llm: MockLLMModel) -> list[str]:
     return seen
 
 
-async def undo(undo_manager: UndoManager, op_ids, session_id: str = "s1", **choices):
-    plan = await undo_manager.plan_undo(session_id, list(op_ids))
-    result = await undo_manager.apply_undo(UndoApproval(plan_id=plan.plan_id, **choices))
+async def revert(revert_manager: RevertManager, op_ids, session_id: str = "s1", **choices):
+    plan = await revert_manager.plan_revert(session_id, list(op_ids))
+    result = await revert_manager.apply_revert(RevertApproval(plan_id=plan.plan_id, **choices))
     return plan, result
 
 
-async def ops(undo_manager: UndoManager, session_id: str = "s1") -> dict[str, object]:
+async def ops(revert_manager: RevertManager, session_id: str = "s1") -> dict[str, object]:
     """The listed operations of the session by their command or argument summary."""
-    views = [op for round_view in await undo_manager.list_rounds(session_id) for op in round_view.operations]
+    views = [op for round_view in await revert_manager.list_rounds(session_id) for op in round_view.operations]
     return {view.args_summary: view for view in views}
 
 

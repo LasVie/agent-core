@@ -15,11 +15,11 @@ from pathlib import Path
 
 import pytest
 
-from openjiuwen.harness.undo import EffectOutcome, UndoStatus
-from openjiuwen.harness.undo.dependencies import list_packages
-from openjiuwen.harness.undo.processes import _alive
+from openjiuwen.harness.revert import EffectOutcome, RevertStatus
+from openjiuwen.harness.revert.dependencies import list_packages
+from openjiuwen.harness.revert.processes import _alive
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
-from tests.unit_tests.harness.undo.support import (  # noqa: F401
+from tests.unit_tests.harness.revert.support import (  # noqa: F401
     agent,
     bash,
     manager,
@@ -27,7 +27,7 @@ from tests.unit_tests.harness.undo.support import (  # noqa: F401
     ops,
     runner,
     script,
-    undo,
+    revert,
 )
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="the shell commands and fakes are POSIX")
@@ -88,7 +88,7 @@ def _venv(ws: Path, packages: dict[str, str]) -> Path:
 
 
 @pytest.mark.asyncio
-async def test_a_reverse_command_runs_when_its_call_is_undone(tmp_path, runner):
+async def test_a_reverse_command_runs_when_its_call_is_reverted(tmp_path, runner):
     ws, outside = tmp_path / "ws", tmp_path / "outside"
     ws.mkdir()
     cache = outside / "cache"
@@ -97,10 +97,10 @@ async def test_a_reverse_command_runs_when_its_call_is_undone(tmp_path, runner):
         await run(agent(ws, um), "make a cache", "s1")
     assert cache.is_dir()
     [view] = (await ops(um)).values()
-    assert view.undoable and view.undo == [f"run rm -r {cache}"]
+    assert view.revertible and view.revert == [f"run rm -r {cache}"]
 
-    _, result = await undo(um, [1])
-    assert result.status == UndoStatus.COMPLETED and not cache.exists()
+    _, result = await revert(um, [1])
+    assert result.status == RevertStatus.COMPLETED and not cache.exists()
 
 
 @pytest.mark.asyncio
@@ -112,14 +112,14 @@ async def test_a_reverse_command_the_shell_checks_refuse_is_not_run(tmp_path, ru
         await run(agent(ws, um), "make a cache", "s1")
     (ws / "cache" / "keep.txt").write_text("mine")  # Made after the agent, so the directory is not deleted.
 
-    _, result = await undo(um, [1])
+    _, result = await revert(um, [1])
     [command] = [a for a in result.operations[0].actions if a.kind.value == "command"]
     assert command.outcome == EffectOutcome.FAILED and "blocked" in command.message
-    assert result.status == UndoStatus.PARTIAL
+    assert result.status == RevertStatus.PARTIAL
 
 
 @pytest.mark.asyncio
-async def test_a_failed_undo_skips_older_operations_on_the_same_object_and_continues(tmp_path, runner):
+async def test_a_failed_revert_skips_older_operations_on_the_same_object_and_continues(tmp_path, runner):
     ws = tmp_path / "ws"
     ws.mkdir()
     um = manager(tmp_path)
@@ -131,14 +131,14 @@ async def test_a_failed_undo_skips_older_operations_on_the_same_object_and_conti
     with scripted(llm):
         await run(agent(ws, um), "go", "s1")
 
-    plan, result = await undo(um, [1, 3])
+    plan, result = await revert(um, [1, 3])
     assert [op.op_id for op in plan.operations] == [3, 2, 1]
     by_id = {op.op_id: op for op in result.operations}
-    assert by_id[3].undone and not (ws / "g.txt").exists(), "an operation on another object is still undone"
-    assert not by_id[2].undone and any(a.outcome == EffectOutcome.FAILED for a in by_id[2].actions)
+    assert by_id[3].reverted and not (ws / "g.txt").exists(), "an operation on another object is still reverted"
+    assert not by_id[2].reverted and any(a.outcome == EffectOutcome.FAILED for a in by_id[2].actions)
     assert all(a.outcome == EffectOutcome.SKIPPED for a in by_id[1].actions)
     assert (ws / "f.txt").read_text() == "one", "#1 was skipped, so f.txt stays as #2 found it"
-    assert result.status == UndoStatus.PARTIAL
+    assert result.status == RevertStatus.PARTIAL
     assert "#1" in result.note and "#2" in result.note
 
 
@@ -154,10 +154,10 @@ async def test_a_declared_outside_path_is_put_back(tmp_path, runner):
         await run(agent(ws, um), "enable the plugin", "s1")
     assert rc.read_text() == "theme=light\nplugin=on\n"
     [view] = (await ops(um)).values()
-    assert view.undoable and view.undo == [f"put back {rc}"]
+    assert view.revertible and view.revert == [f"put back {rc}"]
 
-    _, result = await undo(um, [1])
-    assert result.status == UndoStatus.COMPLETED and rc.read_text() == "theme=light\n"
+    _, result = await revert(um, [1])
+    assert result.status == RevertStatus.COMPLETED and rc.read_text() == "theme=light\n"
 
 
 @pytest.mark.asyncio
@@ -171,7 +171,7 @@ async def test_an_outside_path_changed_afterwards_is_kept(tmp_path, runner):
         await run(agent(ws, um), "write it", "s1")
     rc.write_text("a\nmine\n")
 
-    plan, result = await undo(um, [1])
+    plan, result = await revert(um, [1])
     assert plan.changed_after == [str(rc)]
     assert rc.read_text() == "a\nmine\n" and result.operations[0].actions[0].outcome == EffectOutcome.KEPT
 
@@ -183,18 +183,18 @@ async def test_a_background_process_is_stopped(tmp_path, runner):
     um = manager(tmp_path)
     with scripted(model(bash("sleep 60", "c1", run_in_background=True))):
         await run(agent(ws, um), "serve", "s1")
-    [record] = await um._undo_store().ops("s1")
+    [record] = await um._revert_store().ops("s1")
     assert record.pid is not None
     os.kill(record.pid, 0)  # Running.
 
-    _, result = await undo(um, [1])
-    assert result.status == UndoStatus.COMPLETED
+    _, result = await revert(um, [1])
+    assert result.status == RevertStatus.COMPLETED
     assert result.operations[0].actions[0].message == "stopped"
     assert not _alive(record.pid)
 
 
 @pytest.mark.asyncio
-async def test_a_package_install_in_the_workspace_environment_is_undone(tmp_path, runner):
+async def test_a_package_install_in_the_workspace_environment_is_reverted(tmp_path, runner):
     ws = tmp_path / "ws"
     ws.mkdir()
     _venv(ws, {"foo": "1.0"})
@@ -203,10 +203,10 @@ async def test_a_package_install_in_the_workspace_environment_is_undone(tmp_path
         await run(agent(ws, um), "install", "s1")
     assert list_packages(ws / ".venv") == {"bar": "2.0", "foo": "1.1"}
     [view] = (await ops(um)).values()
-    assert view.files == [] and view.undo == ["restore the packages of .venv"]
+    assert view.files == [] and view.revert == ["restore the packages of .venv"]
 
-    _, result = await undo(um, [1])
-    assert result.status == UndoStatus.COMPLETED and list_packages(ws / ".venv") == {"foo": "1.0"}
+    _, result = await revert(um, [1])
+    assert result.status == RevertStatus.COMPLETED and list_packages(ws / ".venv") == {"foo": "1.0"}
 
 
 @pytest.mark.asyncio
@@ -219,13 +219,13 @@ async def test_an_environment_the_call_created_is_deleted(tmp_path, runner):
     with scripted(model(bash(make, "c1"))):
         await run(agent(ws, um), "make a venv", "s1")
     [view] = (await ops(um)).values()
-    assert view.undo == ["delete the environment .venv"]
-    _, result = await undo(um, [1])
-    assert result.status == UndoStatus.COMPLETED and not (ws / ".venv").exists()
+    assert view.revert == ["delete the environment .venv"]
+    _, result = await revert(um, [1])
+    assert result.status == RevertStatus.COMPLETED and not (ws / ".venv").exists()
 
 
 @pytest.mark.asyncio
-async def test_a_global_install_is_undone(tmp_path, runner, monkeypatch):
+async def test_a_global_install_is_reverted(tmp_path, runner, monkeypatch):
     ws, global_dir, bin_dir = tmp_path / "ws", tmp_path / "global", tmp_path / "bin"
     ws.mkdir()
     global_dir.mkdir()
@@ -238,8 +238,8 @@ async def test_a_global_install_is_undone(tmp_path, runner, monkeypatch):
         await run(agent(ws, um), "install globally", "s1")
     assert (global_dir / "cowsay").exists()
     [view] = (await ops(um)).values()
-    assert view.undoable and any("npm uninstall -g cowsay" in line for line in view.undo)
+    assert view.revertible and any("npm uninstall -g cowsay" in line for line in view.revert)
 
-    _, result = await undo(um, [1])
-    assert result.status == UndoStatus.COMPLETED
+    _, result = await revert(um, [1])
+    assert result.status == RevertStatus.COMPLETED
     assert not (global_dir / "cowsay").exists() and (global_dir / "typescript").read_text().strip() == "5.0.0"
