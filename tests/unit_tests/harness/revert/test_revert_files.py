@@ -7,7 +7,10 @@ creates report.md and changes data/a.csv; hello.txt is changed in two rounds.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -16,7 +19,9 @@ from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.store.kv.in_memory_kv_store import InMemoryKVStore
 from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.harness.revert import OpStatus, RevertApproval, RevertStatus
-from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
+from openjiuwen.harness.revert.planning import INTERRUPTED
+from openjiuwen.harness.revert.tool import LIST_TOOL
+from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted, tool_results_seen
 from tests.unit_tests.fixtures.mock_llm import create_tool_call_response
 from tests.unit_tests.harness.revert.support import (  # noqa: F401
     agent,
@@ -279,9 +284,106 @@ async def test_records_survive_a_restart(tmp_path, runner):
     with scripted(model()):
         await run(agent(ws, fresh), "hello again", "s1")
     listed = {op.op_id: op for round_view in await fresh.list_rounds("s1") for op in round_view.operations}
-    assert "outcome is unknown" in listed[7].reason and not listed[7].revertible
+    assert listed[7].interrupted and listed[7].reason == INTERRUPTED and not listed[7].revertible
     _, result = await revert(fresh, [1])
     assert result.status == RevertStatus.COMPLETED and not (ws / "report.md").exists()
+
+
+async def _until(check, timeout: float = 20.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not await check():
+        assert asyncio.get_running_loop().time() < deadline, "timed out waiting"
+        await asyncio.sleep(0.05)
+
+
+def _write_then_wait(release: Path) -> str:
+    """Writes two.txt, then waits for ``release``: a call stopped after its write, before it returns."""
+    return f"printf two > two.txt; while [ ! -e {release} ]; do sleep 0.05; done"
+
+
+@pytest.mark.asyncio
+async def test_a_call_interrupted_by_a_restart_is_listed_but_not_reverted(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    kv = InMemoryKVStore()
+    um = manager(tmp_path, kv_store=kv)
+    release = tmp_path / "release"  # Outside the workspace: not a change of any call.
+    stuck = _write_then_wait(release)
+    llm = model()
+    rounds_of(llm, [bash("printf one > one.txt", "c1")], [bash(stuck, "c2")])
+    ag = agent(ws, um)
+    with scripted(llm):
+        await run(ag, "write one", "s1")
+        old_round = asyncio.create_task(run(ag, "write two", "s1"))
+
+        async def written() -> bool:
+            return (ws / "two.txt").exists() and any(r.op_id == 2 for r in await um._revert_store().ops("s1"))
+
+        await _until(written)
+        [record] = [r for r in await um._revert_store().ops("s1") if r.op_id == 2]
+        assert record.status == OpStatus.INTENDED and record.changes == [] and record.completed_at is None
+        running = (await ops(um))[stuck]
+        assert not running.interrupted and "still running" in running.reason, "a running call is not interrupted"
+
+        # The worker dies here: nothing more is stored for #2, and the system drops its hold on the workspace.
+        um.release_session("s1")
+        fresh = manager(tmp_path, kv_store=kv)
+        with scripted(model(create_tool_call_response(LIST_TOOL, "{}", tool_call_id="l1"))) as fresh_llm:
+            await run(agent(ws, fresh), "hello again", "s1")
+
+        by_round = {view.round: view for view in await fresh.list_rounds("s1")}
+        [first] = by_round[1].operations
+        assert first.op_id == 1 and first.revertible
+        [lost] = by_round[2].operations
+        assert (lost.op_id, lost.tool_name, lost.args_summary) == (2, "bash", stuck)
+        assert lost.interrupted and not lost.revertible and lost.reason == INTERRUPTED
+        assert lost.files == [] and lost.revert == [], "nothing is made up about what it changed"
+        [(_, content)] = [r for r in tool_results_seen(fresh_llm, -1) if r[0] == "l1"]
+        assert "#2 bash" in str(content) and INTERRUPTED in str(content), "the model sees it too"
+        with pytest.raises(BaseError, match="#2 cannot be reverted"):
+            await fresh.plan_revert("s1", [2])
+        _, result = await revert(fresh, [1])
+        assert result.status == RevertStatus.COMPLETED and not (ws / "one.txt").exists()
+        assert (ws / "two.txt").read_text() == "two", "the interrupted call's file is left as it is"
+
+        release.touch()
+        await old_round
+
+
+@pytest.mark.asyncio
+async def test_a_call_cancelled_with_its_round_reads_as_interrupted(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    release = tmp_path / "release"
+    stuck = _write_then_wait(release)
+    with scripted(model(bash(stuck, "c1"))):
+        round_task = asyncio.create_task(run(agent(ws, um), "write two", "s1"))
+
+        async def written() -> bool:
+            return (ws / "two.txt").exists() and stuck in await ops(um)
+
+        await _until(written)
+        assert not (await ops(um))[stuck].interrupted
+        round_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await round_task
+    release.touch()
+    view = (await ops(um))[stuck]
+    assert view.interrupted and view.reason == INTERRUPTED and not view.revertible, \
+        "its after-call hooks never ran, but it no longer runs"
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_fails_after_writing_is_recorded_as_failed_and_revertible(tmp_path, runner):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path)
+    failing = "printf x > half.txt; exit 3"
+    with scripted(model(bash(failing, "c1"))):
+        await run(agent(ws, um), "try", "s1")
+    view = (await ops(um))[failing]
+    assert view.status == OpStatus.FAILED and not view.interrupted
+    assert view.revertible and view.files == ["half.txt"], "what it changed before it failed is recorded"
+    _, result = await revert(um, [view.op_id])
+    assert result.status == RevertStatus.COMPLETED and not (ws / "half.txt").exists()
 
 
 @pytest.mark.asyncio

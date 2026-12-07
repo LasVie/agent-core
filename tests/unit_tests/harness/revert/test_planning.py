@@ -42,3 +42,8 @@ def test_closure_follows_shared_objects_through_later_operations_only():
 def test_an_operation_that_changed_nothing_is_not_listed():
     assert not listed(_op(1))
     assert listed(_op(2, (ChangeKind.PATH, "a.txt")))
+
+
+def test_a_call_without_an_outcome_is_listed_though_nothing_was_recorded():
+    running_or_interrupted = _op(1).model_copy(update={"status": OpStatus.INTENDED})
+    assert listed(running_or_interrupted), "what it changed is unknown, not nothing"
