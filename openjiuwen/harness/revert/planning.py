@@ -67,6 +67,19 @@ def listed(record: OperationRecord) -> bool:
     )
 
 
+def irreversible(record: OperationRecord) -> bool:
+    """Whether it acted outside the workspace in a way no revert undoes: that effect stays after a revert."""
+    return record.category == EffectCategory.IRREVERSIBLE or (
+        record.category == EffectCategory.REVERSIBLE and not record.revert_args
+    )
+
+
+def shared(earlier: OperationRecord, later: OperationRecord) -> list[str]:
+    """The objects of ``later`` that are the same as one of ``earlier``'s, as change keys."""
+    mine = objects(earlier)
+    return sorted({key for kind, key in objects(later) if any(related((kind, key), obj) for obj in mine)})
+
+
 def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda _digest: True) -> list[str]:
     """Why (part of) the operation cannot be reverted; empty when all of it can.
 

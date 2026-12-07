@@ -118,6 +118,8 @@ DEFAULT_FILE_SIZE_CAP = 1 << 30
 """Largest file stored when the file system cannot clone (1 GB)."""
 REVERT_NOTE_SOURCE_KIND = "revert_note"
 """``source_kind`` metadata of the message that tells the model about a revert."""
+REVERT_NOTE_IDS_METADATA = "revert_note_ids"
+"""Message metadata key: the ids of the revert notes in that message."""
 _DB_FILENAME = "revert.db"
 _RECORD_KEY = "_revert_record"
 _UNRECORDED = "this call was not run because revert could not record it; check the revert storage"
@@ -345,7 +347,8 @@ class RevertManager:
             op_id=record.op_id, round=record.round, tool_name=record.tool_name, args_summary=record.args_summary,
             status=record.status, revertible=not reasons and record.reverted_by is None, reason="; ".join(reasons),
             interrupted=interrupted,
-            reverted_by=record.reverted_by, revert_of=record.revert_of, initiator=record.initiator,
+            reverted_by=record.reverted_by, reverted_partly=record.reverted_partly,
+            revert_of=record.revert_of, initiator=record.initiator,
             files=[c.key for c in record.changes if c.kind == ChangeKind.PATH],
             revert=planning.summary(record),
         )
@@ -396,10 +399,21 @@ class RevertManager:
         current = await self._scan() if self._workspace is not None else None
         operations, changed_after, newest = [], [], set()
         for record in ordered:
+            pulled_by, shared = None, []
+            if record.op_id not in selected:  # Say why: the earliest operation in the plan it shares an object with.
+                for earlier in sorted(ordered, key=lambda r: r.op_id):
+                    if earlier.op_id >= record.op_id:
+                        break
+                    shared = planning.shared(earlier, record)
+                    if shared:
+                        pulled_by = earlier.op_id
+                        break
             operations.append(PlannedOperation(
                 op_id=record.op_id, round=record.round, tool_name=record.tool_name,
                 args_summary=record.args_summary, pulled_in=record.op_id not in selected,
+                pulled_by=pulled_by, shared=shared,
                 actions=self._actions(record), blockers=self._blockers(session_id, record),
+                irreversible=planning.irreversible(record),
             ))
             # The newest operation on a path decides whether someone changed it since.
             for change in planning.path_changes(record):
@@ -516,19 +530,21 @@ class RevertManager:
                     failed_objects |= planning.objects(record)
                 elif EffectOutcome.CANCELLED not in outcomes:
                     planned.reverted = True
-                    record.reverted_by = revert_record.op_id
+                    # What it could not undo stays: an effect outside the workspace, or a path left in place.
+                    planned.partial = bool(planned.blockers) or any(o in _LEFT for o in outcomes)
+                    record.reverted_by, record.reverted_partly = revert_record.op_id, planned.partial
                     await store.put_op(record)
             revert_record = await self._observe_after(before, None, None)
             revert_record.status, revert_record.completed_at = OpStatus.SUCCEEDED, time.time()
             await store.put_op(revert_record)
-            done = all(op.reverted for op in plan.operations)
+            done = all(op.reverted and not op.partial for op in plan.operations)
             plan.status = RevertStatus.COMPLETED if done else RevertStatus.PARTIAL
             await store.put_plan(plan)
         result = RevertResult(plan_id=plan.plan_id, session_id=session_id, status=plan.status,
                             revert_op_id=revert_record.op_id, operations=plan.operations,
                             note=self._note(plan, records))
         if plan.initiator == Initiator.HUMAN:
-            await store.add_note(session_id, result.note)
+            await store.add_note(session_id, result.note, note_id=plan.plan_id)
         kind = RevertEventKind.REVERT_APPLIED if done else RevertEventKind.REVERT_PARTIAL
         await self._emit(RevertEvent(kind=kind, session_id=session_id, round=revert_record.round, result=result))
         return result
@@ -563,6 +579,9 @@ class RevertManager:
                 if path in report.failed or path in report.unrecoverable:
                     reason = "its earlier content was not stored" if path in report.unrecoverable else "write failed"
                     action.outcome, action.message = EffectOutcome.FAILED, reason
+                elif path in report.not_empty:
+                    action.outcome = EffectOutcome.NOT_EMPTY
+                    action.message = "the directory still holds things the call did not create"
                 else:
                     action.outcome = EffectOutcome.REVERTED
         for action in planned.actions:
@@ -660,34 +679,49 @@ class RevertManager:
             return await tool.invoke(args)
 
     def _note(self, plan: RevertPlan, records: dict[int, OperationRecord]) -> str:
-        """What the model is told: each operation and what reverting it did."""
+        """What the model is told: each operation, what reverting it did, and what of it is still in place."""
         cn = self._language == "cn"
         lines = []
         for planned in plan.operations:
             record = records.get(planned.op_id)
+            number = record.round if record else planned.round
             what = f"#{planned.op_id} {planned.tool_name}: {planned.args_summary}"
-            done = [_action_text(a, cn) for a in planned.actions if a.outcome == EffectOutcome.REVERTED]
-            missed = [_action_text(a, cn) + f"（{a.message}）" if cn else _action_text(a, cn) + f" ({a.message})"
-                      for a in planned.actions if a.outcome not in (EffectOutcome.REVERTED, None)]
-            if cn:
-                head = f"- 第 {record.round if record else planned.round} 轮 {what}"
-                status = "已撤销" if planned.reverted else "未完全撤销"
-                body = f"{status}：{'；'.join(done) or '无需动作'}"
-                if missed:
-                    body += f"；未完成：{'；'.join(missed)}"
+            if planned.reverted and not planned.partial:
+                status = "已撤销" if cn else "reverted"
+            elif planned.reverted:
+                status = "部分撤销" if cn else "partly reverted"
             else:
-                head = f"- round {record.round if record else planned.round} {what}"
-                status = "reverted" if planned.reverted else "not fully reverted"
-                body = f"{status}: {'; '.join(done) or 'nothing to do'}"
-                if missed:
-                    body += f"; not done: {'; '.join(missed)}"
-            lines.append(f"{head} — {body}")
+                status = "未完全撤销" if cn else "not fully reverted"
+            if planned.pulled_in and planned.pulled_by is not None:
+                objs = ", ".join(planned.shared)
+                status += (f"（连带：它在 #{planned.pulled_by} 之后也改了 {objs}）" if cn
+                           else f" (taken along: it changed {objs} after #{planned.pulled_by})")
+            items = [_action_text(a, cn) for a in planned.actions if a.outcome == EffectOutcome.REVERTED]
+            items += [_kept_text(a, cn) for a in planned.actions if a.outcome in _LEFT]
+            items += [(f"没有完成：{_action_text(a, cn, done=False)}（{a.message or a.outcome.value}）" if cn
+                       else f"not done: {_action_text(a, cn, done=False)} ({a.message or a.outcome.value})")
+                      for a in planned.actions if a.outcome not in (EffectOutcome.REVERTED, None, *_LEFT)]
+            if planned.blockers:
+                reasons = "；".join(planned.blockers) if cn else "; ".join(planned.blockers)
+                if planned.irreversible:
+                    reasons = f"它在工作区外的效果（{reasons}）" if cn else f"its effect outside the workspace ({reasons})"
+                items.append(f"仍然有效、撤不回：{reasons}" if cn else f"still in effect, cannot be reverted: {reasons}")
+            if not items:
+                items.append("无需动作" if cn else "nothing to do")
+            if cn:
+                lines.append(f"- 第 {number} 轮 {what} — {status}：{'；'.join(items)}")
+            else:
+                lines.append(f"- round {number} {what} — {status}: {'; '.join(items)}")
+        completed = plan.status == RevertStatus.COMPLETED
         if cn:
             who = "用户撤销了下列操作" if plan.initiator == Initiator.HUMAN else "已按你的请求撤销下列操作"
-            return f"[撤销] {who}。已撤销的操作留下的效果已不存在，之后不要再依赖它们：\n" + "\n".join(lines)
+            head = (f"[撤销] {who}。写明“已…”的改动已经撤掉，之后不要再依赖它们；"
+                    "写明“已保留”“仍然有效”的部分还在：\n")
+            return head + "\n".join(lines) + f"\n整体结果：{'全部完成' if completed else '部分完成'}。"
         who = "The user reverted these operations" if plan.initiator == Initiator.HUMAN else "Reverted as you asked"
-        head = f"[Revert] {who}. Effects of reverted operations no longer exist; do not rely on them:\n"
-        return head + "\n".join(lines)
+        head = (f"[Revert] {who}. What is marked done no longer exists; do not rely on it. "
+                "What is marked kept or still in effect is still there:\n")
+        return head + "\n".join(lines) + f"\nOverall: {'completed' if completed else 'partly done'}."
 
     # --------------------------------------------------------------- recording
 
@@ -700,7 +734,7 @@ class RevertManager:
         return True
 
     async def begin_round(self, session: "Session", deep_agent: "DeepAgent", query: Any = None) -> None:
-        """Hold the workspace, number the round, give the model pending revert notes, prepare the first scan."""
+        """Hold the workspace, number the round, prepare the first scan."""
         session_id = session.get_session_id()
         if self._workspace_lock is not None:
             refusal = self._workspace_lock.claim(session_id)
@@ -717,9 +751,6 @@ class RevertManager:
         store = self._revert_store()
         number = await store.next_round(session_id)
         await store.put_round(RoundRecord(session_id=session_id, round=number, query=_query_text(query)))
-        notes = await store.take_notes(session_id)
-        if notes:
-            await self._append_notes(session, deep_agent, notes)
         if self._workspace is not None and self._baseline is None and self._baseline_task is None:
             self._baseline_task = asyncio.create_task(self._first_scan(), name="revert-first-scan")
 
@@ -983,16 +1014,37 @@ class RevertManager:
     def _session_lock(self, session_id: str) -> asyncio.Lock:
         return self._session_locks.setdefault(session_id, asyncio.Lock())
 
-    async def _append_notes(self, session: "Session", deep_agent: "DeepAgent", notes: list[str]) -> None:
+    async def give_notes(self, session: "Session", deep_agent: "DeepAgent", context: Any = None) -> None:
+        """Put the session's pending revert notes into the model context of the round; they leave the queue once
+        saved there.
+
+        Called when the round's input is admitted, after ReAct loaded the context it sends
+        to the model (``context``), so a context state written back before then (a host
+        committing an earlier state late) cannot drop the notes. Each note carries its id in
+        the message metadata, so a note already in the context (the save failed after it was
+        added) is not added a second time.
+        """
+        session_id = session.get_session_id()
+        store = self._revert_store()
+        pending = await store.pending_notes(session_id)
+        if not pending:
+            return
         context_engine = deep_agent.react_agent.context_engine
-        context = context_engine.get_context(session_id=session.get_session_id())
+        if context is None:
+            context = context_engine.get_context(session_id=session_id)
         if context is None:
             context = await context_engine.create_context(session=session)
-        await context.add_messages(UserMessage(
-            content="\n\n".join(notes), metadata={OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA: REVERT_NOTE_SOURCE_KIND},
-        ))
+        present = {note_id for message in context.get_messages() for note_id in _note_ids(message)}
+        missing = [(note_id, text) for note_id, text in pending if note_id not in present]
+        if missing:
+            await context.add_messages(UserMessage(
+                content="\n\n".join(text for _note_id, text in missing),
+                metadata={OPENJIUWEN_MESSAGE_SOURCE_KIND_METADATA: REVERT_NOTE_SOURCE_KIND,
+                          REVERT_NOTE_IDS_METADATA: [note_id for note_id, _text in missing]},
+            ))
         # ReAct reloads the context from the session state when the round starts; save it there too.
         await context_engine.save_contexts(session)
+        await store.ack_notes(session_id, {note_id for note_id, _text in pending})
 
     async def _emit(self, event: RevertEvent) -> None:
         if self._on_event is None:
@@ -1023,17 +1075,40 @@ def _query_text(query: Any, limit: int = 200) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _action_text(action: RevertAction, cn: bool) -> str:
+def _note_ids(message: Any) -> list[str]:
+    metadata = getattr(message, "metadata", None)
+    ids = metadata.get(REVERT_NOTE_IDS_METADATA) if isinstance(metadata, dict) else None
+    return [str(note_id) for note_id in ids] if isinstance(ids, list) else []
+
+
+_LEFT = (EffectOutcome.KEPT, EffectOutcome.NOT_EMPTY)
+"""Outcomes that leave the path as it is: the operation is then only partly reverted."""
+
+
+def _action_text(action: RevertAction, cn: bool, *, done: bool = True) -> str:
+    """One action as the model is told it: what was done, or with ``done=False`` what was to be done."""
     verbs = {
-        ActionKind.STOP: ("停止进程", "stopped process"),
-        ActionKind.COMMAND: ("执行", "ran"),
-        ActionKind.REMOVE_ENV: ("删除环境", "deleted environment"),
-        ActionKind.RESTORE_ENV: ("恢复依赖", "restored packages of"),
-        ActionKind.WRITE: ("写回", "wrote back"),
-        ActionKind.DELETE: ("删除", "deleted"),
-        ActionKind.EXTERNAL: ("写回", "put back"),
+        ActionKind.STOP: ("已停止进程", "停止进程", "stopped process", "stop process"),
+        ActionKind.COMMAND: ("已执行", "执行", "ran", "run"),
+        ActionKind.REMOVE_ENV: ("已删除环境", "删除环境", "deleted environment", "delete environment"),
+        ActionKind.RESTORE_ENV: ("已恢复依赖", "恢复依赖", "restored packages of", "restore packages of"),
+        ActionKind.WRITE: ("已写回", "写回", "wrote back", "write back"),
+        ActionKind.DELETE: ("已删除", "删除", "deleted", "delete"),
+        ActionKind.EXTERNAL: ("已写回", "写回", "put back", "put back"),
     }
-    verb = verbs[action.kind][0 if cn else 1]
+    verb = verbs[action.kind][(0 if done else 1) if cn else (2 if done else 3)]
+    text = f"{verb} {action.target}"
     if action.kind == ActionKind.RESTORE_ENV and action.detail:  # Which packages went back, e.g. foo 1.1 → 1.0.
-        return f"{verb} {action.target}（{action.detail}）" if cn else f"{verb} {action.target} ({action.detail})"
-    return f"{verb} {action.target}"
+        return f"{text}（{action.detail}）" if cn else f"{text} ({action.detail})"
+    if action.kind == ActionKind.WRITE and done:
+        return f"{text}（回到 #{action.op_id} 之前的内容）" if cn else f"{text} (as before #{action.op_id})"
+    return text
+
+
+def _kept_text(action: RevertAction, cn: bool) -> str:
+    """A path the revert left as it is, and why."""
+    if action.outcome == EffectOutcome.NOT_EMPTY:
+        return (f"已保留 {action.target}（目录非空：里面还有不是这次调用创建的东西）" if cn
+                else f"kept {action.target} (the directory is not empty: it holds things the call did not create)")
+    return (f"已保留 {action.target}（之后被改过，按确认时的选择保留）" if cn
+            else f"kept {action.target} (changed after the agent; left as chosen in the confirmation)")

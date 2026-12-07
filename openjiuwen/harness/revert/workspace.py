@@ -57,6 +57,8 @@ class ApplyReport:
     deleted: list[str] = field(default_factory=list)
     unrecoverable: list[str] = field(default_factory=list)
     """Paths whose earlier content was never stored (over the size cap or unreadable)."""
+    not_empty: list[str] = field(default_factory=list)
+    """Directories to delete that were left, because something not being deleted is still in them."""
     failed: list[str] = field(default_factory=list)
 
 
@@ -226,6 +228,7 @@ class WorkspaceSnapshot:
             report.deleted.append(path)
         except OSError:
             if full.is_dir() and any(full.iterdir()):
-                return  # Something the call did not create still lives there.
+                report.not_empty.append(path)  # Something the call did not create still lives there.
+                return
             logger.warning("revert: failed to remove %s", path, exc_info=True)
             report.failed.append(path)

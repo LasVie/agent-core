@@ -5,9 +5,12 @@
 Hooks and where they run (see ``rails/AGENTS.md`` for the routing):
 
 - ``BEFORE_INVOKE`` (outer DeepAgent): hold the workspace for the session, number
-  the round, give the model the notes of reverts done since the last round, start
-  the session's first workspace scan. Runs first in its chain, so the model sees
-  the notes in this round. A failure stops the round (``AbortError``).
+  the round, start the session's first workspace scan. A failure stops the round
+  (``AbortError``).
+- ``ON_USER_MESSAGE`` (inner ReAct): give the model the notes of reverts done since
+  the last round, in the context ReAct loaded for this round, just before the
+  round's input. A note leaves the queue once it is saved there; a failure stops the
+  round (``AbortError``) and the note stays queued.
 - ``BEFORE_TOOL_CALL`` (inner ReAct): scan and record the intent of a call that may
   change something. Runs last, after permission and interrupt rails decided
   whether the call runs.
@@ -38,7 +41,7 @@ if TYPE_CHECKING:
     from openjiuwen.harness.revert.manager import RevertManager
     from openjiuwen.harness.workspace.workspace import Workspace
 
-# Give pending revert notes before any other rail's BEFORE_INVOKE reads the context.
+# Hold the workspace and number the round before any other rail's BEFORE_INVOKE runs.
 _ROUND_PRIORITY = 10_000
 # Read a tool's outcome before any other rail rewrites it.
 _OUTCOME_PRIORITY = 1_000_000
@@ -124,6 +127,17 @@ class RevertRail(DeepAgentRail):
         except Exception as exc:  # Plain callback errors are only logged; abort to stop the round.
             error = exc if isinstance(exc, BaseError) else build_error(
                 StatusCode.DEEPAGENT_RUNTIME_ERROR, cause=exc, error_msg=f"revert round start failed: {exc}",
+            )
+            raise AbortError(reason=str(error), cause=error) from exc
+
+    async def on_user_message(self, ctx: AgentCallbackContext) -> None:
+        if ctx.session is None or self._deep_agent is None:
+            return
+        try:
+            await self._manager.give_notes(ctx.session, self._deep_agent, ctx.context)
+        except Exception as exc:  # Stop the round: the note stays queued for the next one.
+            error = exc if isinstance(exc, BaseError) else build_error(
+                StatusCode.DEEPAGENT_RUNTIME_ERROR, cause=exc, error_msg=f"revert note failed: {exc}",
             )
             raise AbortError(reason=str(error), cause=error) from exc
 

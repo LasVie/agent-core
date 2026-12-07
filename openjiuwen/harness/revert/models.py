@@ -59,6 +59,8 @@ class EffectOutcome(str, Enum):
     FAILED = "failed"
     KEPT = "kept"
     """Left as it is because someone changed it after the agent."""
+    NOT_EMPTY = "not_empty"
+    """A directory the call created, left in place because something the call did not create is still in it."""
     CANCELLED = "cancelled"
     """The person unchecked it in the confirmation."""
     SKIPPED = "skipped"
@@ -121,6 +123,8 @@ class OperationRecord(BaseModel):
     """For a revert: who asked for it."""
     reverted_by: int | None = None
     """The revert operation that reverted this one."""
+    reverted_partly: bool = False
+    """Its revert left part of it in place: an effect that cannot be reverted, or a path kept."""
     created_at: float = Field(default_factory=time.time)
     completed_at: float | None = None
 
@@ -150,6 +154,8 @@ class OperationView(BaseModel):
     """It stopped before its outcome was recorded, so what it changed is unknown and it is not reverted.
     A call still running also has no outcome, but is not interrupted."""
     reverted_by: int | None = None
+    reverted_partly: bool = False
+    """Its revert left part of it in place; see ``PlannedOperation.partial``."""
     revert_of: list[int] = Field(default_factory=list)
     initiator: Initiator | None = None
     files: list[str] = Field(default_factory=list)
@@ -195,10 +201,19 @@ class PlannedOperation(BaseModel):
     args_summary: str
     pulled_in: bool = False
     """Added because it changed the same object after a selected operation."""
+    pulled_by: int | None = None
+    """For an operation taken along: the earliest operation in the plan it shares an object with."""
+    shared: list[str] = Field(default_factory=list)
+    """For an operation taken along: the objects it shares with ``pulled_by``, as change keys."""
     actions: list[RevertAction] = Field(default_factory=list)
     blockers: list[str] = Field(default_factory=list)
-    """Parts of it that cannot be reverted."""
+    """Parts of it that cannot be reverted; they stay in effect after the revert."""
+    irreversible: bool = False
+    """It acted outside the workspace in a way no revert undoes, such as sending a message."""
     reverted: bool = False
+    """Its revert ran: no action failed or was cancelled, and the operation is marked reverted."""
+    partial: bool = False
+    """Reverted, but part of it is still in place: a blocker, or an action that kept its path."""
 
 
 class RevertStatus(str, Enum):

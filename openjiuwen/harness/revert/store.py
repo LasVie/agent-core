@@ -6,13 +6,15 @@ Keys live under ``revert:``:
 
 - ``revert:<session>:op:<12-digit id>``, ``revert:<session>:op_seq``
 - ``revert:<session>:round:<6-digit number>``, ``revert:<session>:round_seq``
-- ``revert:<session>:notes``: revert notes the model has not been given yet
+- ``revert:<session>:notes``: revert notes not yet saved in the session's model context, as
+  ``{"id", "text"}`` objects (older entries are plain strings)
 - ``revert:plan:<id>``
 - ``revert:workspace:<key>:baseline``: the latest workspace scan
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import TypeVar
 
@@ -26,6 +28,10 @@ from openjiuwen.harness.revert.models import SCHEMA_VERSION, OperationRecord, Ro
 
 _PREFIX = "revert"
 _RecordT = TypeVar("_RecordT", bound=BaseModel)
+
+
+def _note_id(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 def _text(raw: str | bytes | None) -> str | None:
@@ -89,17 +95,26 @@ class RevertStore:
 
     # --------------------------------------------------------------------- notes
 
-    async def add_note(self, session_id: str, note: str) -> None:
-        key = f"{_PREFIX}:{session_id}:notes"
-        notes = json.loads(_text(await self._kv.get(key)) or "[]")
-        await self._kv.set(key, json.dumps([*notes, note], ensure_ascii=False))
+    async def add_note(self, session_id: str, note: str, note_id: str | None = None) -> None:
+        """Queue a note for the model; ``note_id`` marks it in the context, by default a digest of the text."""
+        notes = await self.pending_notes(session_id)
+        entries = [{"id": nid, "text": text} for nid, text in [*notes, (note_id or _note_id(note), note)]]
+        await self._kv.set(f"{_PREFIX}:{session_id}:notes", json.dumps(entries, ensure_ascii=False))
 
-    async def take_notes(self, session_id: str) -> list[str]:
+    async def pending_notes(self, session_id: str) -> list[tuple[str, str]]:
+        """Notes not yet saved in the session's context, oldest first, as ``(id, text)``. Reading keeps them."""
+        raw = json.loads(_text(await self._kv.get(f"{_PREFIX}:{session_id}:notes")) or "[]")
+        return [(entry["id"], entry["text"]) if isinstance(entry, dict) else (_note_id(entry), entry)
+                for entry in raw]
+
+    async def ack_notes(self, session_id: str, note_ids: set[str]) -> None:
+        """Drop the notes now saved in the session's context; notes queued since stay."""
         key = f"{_PREFIX}:{session_id}:notes"
-        notes = json.loads(_text(await self._kv.get(key)) or "[]")
-        if notes:
+        left = [{"id": nid, "text": text} for nid, text in await self.pending_notes(session_id) if nid not in note_ids]
+        if left:
+            await self._kv.set(key, json.dumps(left, ensure_ascii=False))
+        else:
             await self._kv.delete(key)
-        return notes
 
     # --------------------------------------------------------------------- plans
 
