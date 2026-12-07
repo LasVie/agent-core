@@ -7,12 +7,12 @@ type: S
 modules:
 - openjiuwen/harness
 files:
-- openjiuwen/harness/undo/manager.py
-- openjiuwen/harness/undo/rail.py
-- openjiuwen/harness/undo/planning.py
-- openjiuwen/harness/undo/models.py
-- openjiuwen/harness/undo/store.py
-- openjiuwen/harness/undo/tool.py
+- openjiuwen/harness/revert/manager.py
+- openjiuwen/harness/revert/rail.py
+- openjiuwen/harness/revert/planning.py
+- openjiuwen/harness/revert/models.py
+- openjiuwen/harness/revert/store.py
+- openjiuwen/harness/revert/tool.py
 ---
 
 # S_20 工具操作撤销（记录、撤销单与确认后执行）
@@ -22,18 +22,18 @@ files:
 | 项 | 值 |
 |---|---|
 | 类型 | spec |
-| 关联模块 | `openjiuwen/harness/undo/`（`manager.py` / `rail.py` / `tool.py` / `planning.py` / `models.py` / `store.py` / `workspace.py` / `manifest.py` / `objects.py` / `effects.py` / `dependencies.py` / `external.py` / `processes.py` / `lock.py`） |
+| 关联模块 | `openjiuwen/harness/revert/`（`manager.py` / `rail.py` / `tool.py` / `planning.py` / `models.py` / `store.py` / `workspace.py` / `manifest.py` / `objects.py` / `effects.py` / `dependencies.py` / `external.py` / `processes.py` / `lock.py`） |
 | 关联设计 | `D-20261129-1937-tool-undo` |
 | 关联 feature | `F_20261130_0350_tool-undo` |
-| 最近一次修订日期 | 2026-11-30 |
+| 最近一次修订日期 | 2026-12-07 |
 
 ## 范围 / 边界
 
-`UndoManager` 记录 DeepAgent 每次可能有改动的工具调用留下了什么，按轮列出，并在人确认后撤销选中的调用。
+`RevertManager` 记录 DeepAgent 每次可能有改动的工具调用留下了什么，按轮列出，并在人确认后撤销选中的调用。
 对话上下文从不回退；撤销后只追加一条说明。
 
 **术语**：一次工具调用及其全部效果是一个**操作**（`OperationRecord`，会话内编号 `#op_id`）；
-操作改动的每个东西是一个**对象**（`Change.kind` + `Change.key`）；撤销一组操作前计算的结果是**撤销单**（`UndoPlan`）。
+操作改动的每个东西是一个**对象**（`Change.kind` + `Change.key`）；撤销一组操作前计算的结果是**撤销单**（`RevertPlan`）。
 
 本规约覆盖：记录（工作区文件、工作区依赖环境、全局包、已声明的工作区外路径、后台进程、声明的撤销命令或撤销工具）、
 按轮清单、撤销单计算、确认后执行、撤销说明写入上下文。不覆盖：远程或对外效果的撤销、子智能体内部的全局安装、
@@ -41,47 +41,47 @@ files:
 
 ## 不变量
 
-1. **上下文只追加**：人发起的撤销完成后，说明存入 `undo:<会话>:notes`；下一轮外层 `BEFORE_INVOKE` 把全部待写说明合成一条
-   `UserMessage`（metadata `source_kind = UNDO_NOTE_SOURCE_KIND`）追加进上下文，并 `save_contexts(session)`，因为 ReAct 在轮开始时从会话状态重载上下文。
+1. **上下文只追加**：人发起的撤销完成后，说明存入 `revert:<会话>:notes`；下一轮外层 `BEFORE_INVOKE` 把全部待写说明合成一条
+   `UserMessage`（metadata `source_kind = REVERT_NOTE_SOURCE_KIND`）追加进上下文，并 `save_contexts(session)`，因为 ReAct 在轮开始时从会话状态重载上下文。
    本模块从不改写或删除已有消息。
 2. **只记录可能有改动的调用**：`effects.UNTRACKED_TOOLS`（读、搜索、计划、记忆写入）不扫描也不进清单；其余调用在
    `BEFORE_TOOL_CALL` 与 `AFTER_TOOL_CALL`/`ON_TOOL_EXCEPTION` 各扫描一次工作区，两次清单之差即该调用的路径改动。
    `prepare_agent` 把这些工具卡片设为 `parallel_safe=False`，使同一步内可能写入的调用逐个执行，改动归属准确。
 3. **记录先于执行**：意图记录写不进存储时，该调用被跳过（`_skip_tool_calls`），返回错误结果给模型。
-4. **不经确认不执行**：`plan_undo` 只计算并保存撤销单；`apply_undo` 才执行。`initiator=HUMAN` 时会话须没有正在运行的轮。
-   `apply_undo` 先用相同选择重算撤销单，`signature` 与确认时不同则拒绝且不做任何改动。
+4. **不经确认不执行**：`plan_revert` 只计算并保存撤销单；`apply_revert` 才执行。`initiator=HUMAN` 时会话须没有正在运行的轮。
+   `apply_revert` 先用相同选择重算撤销单，`signature` 与确认时不同则拒绝且不做任何改动。
 5. **同一对象从新到旧连带**：两个对象相同指 kind 与 key 相同；`PATH`/`EXTERNAL` 还包括互为上下级的路径；
    `ENVIRONMENT` 与其中的 `PACKAGE`（键 `<env>::<name>`）相同。选中操作之后、未撤销、本身不是撤销、改过相同对象的操作递归加入，按 `op_id` 降序执行。
 6. **灰显的操作不能被直接选中**：有 `planning.blockers` 的操作直接选中时被拒绝；被连带进来时执行其可撤部分，其余列在 `PlannedOperation.blockers`。
 7. **之后被改过的路径默认保留**：撤销单中每个路径取撤销单里最新相关操作的改后状态，与当前状态（工作区按扫描，外部路径按 `changed_since`）比较，
-   不同则进 `changed_after`；执行时这些路径记 `KEPT`，除非在 `UndoApproval.include_changed` 中。
+   不同则进 `changed_after`；执行时这些路径记 `KEPT`，除非在 `RevertApproval.include_changed` 中。
 8. **失败不扩散**：某操作有动作 `FAILED` 时，撤销单中更早的、与它共享对象的操作全部记 `SKIPPED`；其余操作照常执行；撤销单结果为 `PARTIAL`。
-   一个操作只有在没有 `FAILED`、也没有 `CANCELLED` 的动作时才算撤销（填 `undone_by`）。
-9. **撤销是终态**：每次执行产生一条 `tool_name="undo"`、`undo_of=[…]` 的操作记录，执行前后同样扫描工作区和依赖环境（清单列出它改回的路径，基线随之更新），
-   不列全局包、不备份外部路径。它本身不能撤销（`planning.blockers` 只返回 `FINAL_UNDO`），也不会被连带（见 5）。
-10. **一个目录一个会话**：工作区锁被其他会话持有时，本会话该轮不记录任何操作、照常运行，并发一次 `UndoEventKind.UNAVAILABLE`。
+   一个操作只有在没有 `FAILED`、也没有 `CANCELLED` 的动作时才算撤销（填 `reverted_by`）。
+9. **撤销是终态**：每次执行产生一条 `tool_name="revert"`、`revert_of=[…]` 的操作记录，执行前后同样扫描工作区和依赖环境（清单列出它改回的路径，基线随之更新），
+   不列全局包、不备份外部路径。它本身不能撤销（`planning.blockers` 只返回 `FINAL_REVERT`），也不会被连带（见 5）。
+10. **一个目录一个会话**：工作区锁被其他会话持有时，本会话该轮不记录任何操作、照常运行，并发一次 `RevertEventKind.UNAVAILABLE`。
 11. **存储在工作区外**：`storage_dir` 位于工作区内时绑定失败（`check_workspace`）。
-12. **模型的撤销必经人确认**：`undo_operations` 每次调用都由 `UndoConfirmRail` 先 `plan_undo(initiator=MODEL)`，以撤销单发起确认中断
-    （`InterruptRequest.metadata["undo_plan"]`；`ui_options` 只给 `allow_once`、`reject` 两项，宿主不提供"记住"），不适用自动确认；人批准后 rail 把撤销单号写进调用参数，工具才 `apply_undo`；人拒绝时作废撤销单、不执行工具。
+12. **模型的撤销必经人确认**：`revert_operations` 每次调用都由 `RevertConfirmRail` 先 `plan_revert(initiator=MODEL)`，以撤销单发起确认中断
+    （`InterruptRequest.metadata["revert_plan"]`；`ui_options` 只给 `allow_once`、`reject` 两项，宿主不提供"记住"），不适用自动确认；人批准后 rail 把撤销单号写进调用参数，工具才 `apply_revert`；人拒绝时作废撤销单、不执行工具。
     编号不存在或灰显时直接拒绝调用，不打扰人。模型发起的撤销说明只作为工具结果返回，不进待写说明。
 
 ## 接口契约
 
-### UndoManager（`harness/undo/manager.py`）
+### RevertManager（`harness/revert/manager.py`）
 
 | 方法 | 语义 |
 |---|---|
-| `UndoManager(*, kv_store=None, storage_dir=None, workspace_root=None, dependency_dirs=..., build_output_dirs=..., file_size_cap=1<<30, use_clones=True, declarations=None, outward_commands=..., on_event=None, model_tool=True)` | 缺省 kv 为 `storage_dir/undo.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/undo`。`workspace_root` 指定扫描目录，缺省为 agent 工作区 |
-| `rails() -> list` | 要注册到 DeepAgent 的全部 rail：`UndoRail`，`model_tool` 为真时再加 `UndoConfirmRail` |
-| `rail() -> UndoRail` | 只取记录 rail |
+| `RevertManager(*, kv_store=None, storage_dir=None, workspace_root=None, dependency_dirs=..., build_output_dirs=..., file_size_cap=1<<30, use_clones=True, declarations=None, outward_commands=..., on_event=None, model_tool=True)` | 缺省 kv 为 `storage_dir/revert.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/revert`。`workspace_root` 指定扫描目录，缺省为 agent 工作区 |
+| `rails() -> list` | 要注册到 DeepAgent 的全部 rail：`RevertRail`，`model_tool` 为真时再加 `RevertConfirmRail` |
+| `rail() -> RevertRail` | 只取记录 rail |
 | `async list_rounds(session_id, *, limit=None) -> list[RoundView]` | 新轮在前；每轮只含 `planning.listed` 为真的操作 |
-| `async plan_undo(session_id, op_ids, *, initiator=HUMAN, reason="") -> UndoPlan` | 见不变量 4–7；所选操作不存在、已撤销或有 blockers 时抛 `BaseError` |
-| `async apply_undo(approval, *, round_number=None) -> UndoResult` | 见不变量 4、7–9；返回含每个动作结果与给模型的 `note` |
-| `async decline_undo(plan_id) -> UndoPlan` | 撤销单作废 |
+| `async plan_revert(session_id, op_ids, *, initiator=HUMAN, reason="") -> RevertPlan` | 见不变量 4–7；所选操作不存在、已撤销或有 blockers 时抛 `BaseError` |
+| `async apply_revert(approval, *, round_number=None) -> RevertResult` | 见不变量 4、7–9；返回含每个动作结果与给模型的 `note` |
+| `async decline_revert(plan_id) -> RevertPlan` | 撤销单作废 |
 | `bind_workspace(root, *, sandboxed, kept_dirs=frozenset())` / `check_workspace(root)` | 由 rail 调用；沙箱中不扫描文件 |
 | `release_session(session_id) -> bool` / `async delete_session(session_id)` | 让出工作区；删除会话记录（内容仓库保留） |
 
-### UndoRail（`harness/undo/rail.py`）
+### RevertRail（`harness/revert/rail.py`）
 
 | 事件 | 优先级 | 行为 |
 |---|---|---|
@@ -90,36 +90,36 @@ files:
 | `AFTER_TOOL_CALL` / `ON_TOOL_EXCEPTION`（内层） | 1000000 | 在其他 rail 改写结果之前扫描并完成记录 |
 | `AFTER_INVOKE`（外层） | 1 | 保存最新扫描为基线、发 `ROUND_READY`（附本轮 `RoundView`） |
 
-### 模型工具（`harness/undo/tool.py`）
+### 模型工具（`harness/revert/tool.py`）
 
-`model_tool` 为真时 `UndoRail.init` 注册两个工具（卸载时按卡片身份移除）：
+`model_tool` 为真时 `RevertRail.init` 注册两个工具（卸载时按卡片身份移除）：
 
 | 工具 | 参数 | 结果 |
 |---|---|---|
-| `list_undo_operations` | `rounds`（可选，缺省 5） | 最近几轮的操作：`#n 工具: 摘要 — undoable: … / cannot be undone: … / undone by #m` |
-| `undo_operations` | `op_ids`（必填）、`reason`（必填） | 经确认后执行，返回撤销说明；未经确认的调用返回错误 |
+| `list_revertible_operations` | `rounds`（可选，缺省 5） | 最近几轮的操作：`#n 工具: 摘要 — revertible: … / cannot be reverted: … / reverted by #m` |
+| `revert_operations` | `op_ids`（必填）、`reason`（必填） | 经确认后执行，返回撤销说明；未经确认的调用返回错误 |
 
 两个工具的卡片显式声明 `exposure=ToolExposure.DIRECT`：开启渐进式工具加载（`progressive_tool_enabled`）时也直接给模型，不藏在 `tool_search` 后面。
-两个工具都在 `UNTRACKED_TOOLS` 中：列清单不是操作，撤销由 `apply_undo` 自己记录。人的答复为 `ConfirmPayload`；dict 答复还可带
-`include_changed`、`cancelled_actions`（同 `UndoApproval`）。
+两个工具都在 `UNTRACKED_TOOLS` 中：列清单不是操作，撤销由 `apply_revert` 自己记录。人的答复为 `ConfirmPayload`；dict 答复还可带
+`include_changed`、`cancelled_actions`（同 `RevertApproval`）。
 
 ### 撤销动作的顺序与执行
 
 单个操作内依次执行：`STOP`（按 pid 停止所在进程组，pid 与自身同组时只停该进程，并核对启动时间）→ `COMMAND`（声明的撤销命令或撤销工具、
 由全局包列表生成的命令；shell 命令先过 `check_injection`，再用已挂载 `PermissionInterruptRail` 的 `engine` 按全局策略复查，`DENY` 则不执行）→
 `WRITE`/`DELETE`（写回改前内容或删除，目录只在为空时删除）→ `REMOVE_ENV`/`RESTORE_ENV`（按改前包列表重装）→ `EXTERNAL`（写回外部路径备份）。
-命令与工具在 agent 的执行环境中直接调用，不经过模型与 rail。`UndoApproval.cancelled_actions` 中的动作记 `CANCELLED`。
+命令与工具在 agent 的执行环境中直接调用，不经过模型与 rail。`RevertApproval.cancelled_actions` 中的动作记 `CANCELLED`。
 
 ## 数据结构
 
 | 数据 | 键 / 位置 | 说明 |
 |---|---|---|
-| `OperationRecord` | `undo:<会话>:op:<12 位号>`，序号 `undo:<会话>:op_seq` | `changes`、`undo_tool`/`undo_args`、`generated_undo`/`generated_cannot`、`packages_before`、`external_backups`、`pid`/`pid_started`、`undo_of`、`initiator`、`undone_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为结果未知 |
+| `OperationRecord` | `revert:<会话>:op:<12 位号>`，序号 `revert:<会话>:op_seq` | `changes`、`revert_tool`/`revert_args`、`generated_revert`/`generated_cannot`、`packages_before`、`external_backups`、`pid`/`pid_started`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为结果未知 |
 | `Change` | 内嵌 | `PATH`（值为清单条目列表）、`PACKAGE`、`ENVIRONMENT`（`"present"`/`None`）、`GLOBAL`（`<manager>::<name>`）、`EXTERNAL`、`PROCESS` |
-| `RoundRecord` | `undo:<会话>:round:<6 位号>`，`undo:<会话>:round_seq` | 轮号、用户输入前 200 字、起止时间 |
-| `UndoPlan` | `undo:plan:<id>` | `selected`、`operations`（降序）、`changed_after`、`signature`、`status`、`undo_op_id` |
-| 待写说明 | `undo:<会话>:notes` | 下一轮开始时取走 |
-| 基线清单 | `undo:workspace:<工作区键>:baseline` | 每轮结束保存，下次进程复用其 stat 缓存 |
+| `RoundRecord` | `revert:<会话>:round:<6 位号>`，`revert:<会话>:round_seq` | 轮号、用户输入前 200 字、起止时间 |
+| `RevertPlan` | `revert:plan:<id>` | `selected`、`operations`（降序）、`changed_after`、`signature`、`status`、`revert_op_id` |
+| 待写说明 | `revert:<会话>:notes` | 下一轮开始时取走 |
+| 基线清单 | `revert:workspace:<工作区键>:baseline` | 每轮结束保存，下次进程复用其 stat 缓存 |
 | 文件内容 | `storage_dir/objects/<工作区键>/<sha256 前两位>/<sha256>` | 按内容寻址，能克隆时克隆 |
 
 ## 与其它 spec 的关系

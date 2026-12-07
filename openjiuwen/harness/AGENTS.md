@@ -45,6 +45,7 @@ harness/
 ├── prompts/               # 提示词构建：builder / sections/ / tools/ / l10n（S_06）
 ├── rails/                 # 行为约束层：三层基类 + 事件路由 + priority（见 rails/AGENTS.md，S_04）
 ├── resources/             # 扩展包：extension_loader / extension_resolver / template_card（展示卡片）（S_13）
+├── revert/                # 工具操作撤销：manager / rail / planning / models / store / workspace / manifest / objects / effects / dependencies / external / processes / lock（S_20）
 ├── schema/                # 数据模型：config / state / task / stop_condition / interaction（S_07）
 ├── security/              # 工具权限引擎：tiered_policy / file_guard / shell_ast（S_08）
 ├── skills/                # skill 库状态（library_state）（S_16）
@@ -52,7 +53,6 @@ harness/
 ├── subagents/             # 内置子代理：browser / code / cua / explore / mobile_gui / plan / research / verification（S_18）
 ├── task_loop/             # 任务循环：controller / event_handler / event_executor（S_03）
 ├── tools/                 # 工具集合：shell / web / worktree / subagent / skills ...（S_05）
-├── undo/                  # 工具操作撤销：manager / rail / planning / models / store / workspace / manifest / objects / effects / dependencies / external / processes / lock（S_20）
 └── workspace/             # 工作空间：workspace.py / directory_builder.py（S_09）
 ```
 
@@ -81,7 +81,7 @@ harness/
 | 个人上下文 | `personal_context/` | `S_17` |
 | 子代理与生命周期 | `subagents/` + `subagent_lifecycle.py` | `S_18` |
 | 协议 Harness 实现 / IO adapter / manifest 工厂 | `openjiuwen/harness_providers/`（同级包，见其 `AGENTS.md`） | `S_19` |
-| 工具操作撤销 | `undo/` | `S_20` |
+| 工具操作撤销 | `revert/` | `S_20` |
 
 ## 架构铁律
 
