@@ -58,7 +58,7 @@ core 的空状态写入要修、swarm 的聊天记录要按时间截断并同步
 | 人在空闲时勾选 #7、#8 并确认 | 不支持 | requests 被卸载，report.md 被删、data/a.csv 写回原内容；下一轮开头模型看到一条撤销说明 |
 | 人只勾第 1 轮的 #2（hello.txt） | 不支持 | 确认框连带勾上 #5；确认后 hello.txt 变回 `hello` |
 | #8 之后用户在编辑器里又改了 data/a.csv | 不支持 | 确认框标出"你之后改过此文件"，该文件默认不写回 |
-| 模型调用 `revert_operations(ids=[7])` | 不支持 | 弹出确认；人同意才执行，结果作为工具返回值；人拒绝则返回拒绝 |
+| 模型调用 `revert_operations(op_ids=[7], reason="装错了包")` | 不支持 | 弹出确认；人同意才执行，结果作为工具返回值；人拒绝则返回拒绝 |
 | 撤销 #7 之后反悔 | 不支持 | "撤销 #7"在清单里灰显，不能再撤；需要 requests 只能让智能体重新安装 |
 | 智能体运行中 | 不支持 | 人发起撤销的入口不可用 |
 
@@ -293,44 +293,48 @@ flowchart LR
 | 类名 / 所属模块 | 变更类型与可见范围 | 职责与边界 | 关系 |
 | --- | --- | --- | --- |
 | `harness.revert.RevertManager` | 新增；公开 | 宿主与 CLI 的唯一入口；不直接响应 rail 事件以外的工具调用 | 组合 `RevertStore`、`WorkspaceSnapshot`、`ObjectStore`、`DeclarationTable`；创建 `RevertRail` |
-| `harness.revert.RevertRail` | 新增；公开（随 `RevertManager.rail()` 获取） | 记录与说明写入；不执行撤销 | 继承 `DeepAgentRail`；回调 `RevertManager` |
-| `harness.revert.RevertOperationsTool` | 新增；内部 | 模型可见的撤销工具；只在确认后调用 `RevertManager.apply` | 继承 `Tool` |
+| `harness.revert.RevertRail` | 新增；公开（`RevertManager.rail()`；宿主注册用 `rails()`） | 记录与说明写入；不执行撤销 | 继承 `DeepAgentRail`；回调 `RevertManager` |
+| `harness.revert.ListRevertibleOperationsTool` | 新增；内部（实施中新增，见 F） | 模型可见的清单工具 `list_revertible_operations` | 继承 `Tool` |
+| `harness.revert.RevertOperationsTool` | 新增；内部 | 模型可见的撤销工具 `revert_operations`；只在人确认后调用 `RevertManager.apply_revert` | 继承 `Tool` |
 | `harness.revert.RevertConfirmRail` | 新增；内部 | 拦截 `revert_operations`，以撤销单为内容发起确认中断 | 继承 `ConfirmInterruptRail` |
 
 ##### RevertManager
 
 - 构造：`RevertManager(*, kv_store: BaseKVStore | None = None, storage_dir: str | Path | None = None, workspace_root: str | Path | None = None,
-  dependency_dirs=..., build_output_dirs=..., file_size_cap: int | None = 1 << 30, declarations: dict[str, EffectDeclaration] | None = None,
-  outward_commands=..., model_tool: bool = True, on_event: Callable[[RevertEvent], Any] | None = None)`。
+  dependency_dirs=..., build_output_dirs=..., file_size_cap: int | None = 1 << 30, use_clones: bool = True,
+  declarations: dict[str, EffectDeclaration] | None = None, outward_commands=..., on_event: Callable[[RevertEvent], Any] | None = None,
+  model_tool: bool = True)`。
   缺省 kv 为 `storage_dir/revert.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/revert`，必须在工作区之外。
   `workspace_root` 用于宿主改的目录不是 agent 工作区的情况（CLI 改当前目录、swarm 改项目目录），沿用第一版语义。
 
 | 关键方法签名 | 职责与调用条件 | 参数与返回值 | 异常与副作用 |
 | --- | --- | --- | --- |
-| `rail() -> RevertRail` | 注册到 DeepAgent | 同一实例 | 无 |
+| `rails() -> list` | 注册到 DeepAgent 的全部 rail | `RevertRail`；`model_tool` 为真时再加 `RevertConfirmRail` | 无 |
+| `rail() -> RevertRail` | 只取记录 rail | 同一实例 | 无 |
 | `async list_rounds(session_id: str, *, limit: int \| None = None) -> list[RoundView]` | 任何时候 | 新轮在前；每轮含操作视图（可撤 / 灰显原因 / 已撤销 / 撤销项） | 无 |
 | `async plan_revert(session_id: str, op_ids: list[int], *, initiator: Initiator = Initiator.HUMAN, reason: str = "") -> RevertPlan` | 人发起时会话须空闲；模型发起由工具在本轮内调用 | 返回含连带项、每对象动作、冲突的撤销单并保存 | 空闲检查失败、操作不存在或已撤销时抛 `BaseError` |
-| `async apply_revert(approval: RevertApproval) -> RevertResult` | 撤销单已由人确认 | `approval` 给出计划号与人对冲突文件、命令项的取舍 | 执行动作；写入撤销操作记录；人发起时登记待写入的说明 |
-| `async decline_revert(plan_id: str) -> None` | 人拒绝 | — | 计划作废 |
-| `release_session(session_id: str) -> bool`、`async delete_session(session_id: str) -> None` | 宿主切换或删除会话 | 同第一版 | 释放工作区锁 / 删除记录并清理不再引用的内容 |
+| `async apply_revert(approval: RevertApproval, *, round_number: int \| None = None) -> RevertResult` | 撤销单已由人确认 | `approval` 给出计划号与人对之后被改过的路径、单个动作的取舍（见 §5.3） | 先用同样的选择重算撤销单，签名不同则拒绝且不做改动；执行动作；写入撤销操作记录；人发起时登记待写入的说明 |
+| `async decline_revert(plan_id: str) -> RevertPlan` | 人拒绝 | 返回作废后的撤销单 | 计划作废；不在等待确认时抛 `BaseError` |
+| `release_session(session_id: str) -> bool`、`async delete_session(session_id: str) -> None` | 宿主切换或删除会话 | 同第一版 | 释放工作区锁 / 删除会话记录（内容仓库保留） |
 
 ##### RevertRail
 
 | 回调 | 行为 |
 | --- | --- |
-| `init(agent)` | 给 bash、代码执行工具卡片加声明参数（`side_effect`、`reverse_command`、`external_paths`）；把会写的工具卡片标为 `parallel_safe=False`（D-05）；开启模型工具时注册 `RevertOperationsTool` 与 `RevertConfirmRail` |
-| `before_invoke` | 认领工作区锁；轮号 +1；把待写入的撤销说明追加进上下文并清空（D-10）；首轮在后台建立基线 |
+| `init(agent)` | 给 bash、代码执行工具卡片加声明参数（`side_effect`、`reverse_command`、`external_paths`）；把会写的工具卡片标为 `parallel_safe=False`（D-05）；开启模型工具时注册 `list_revertible_operations`、`revert_operations` 两个工具（`exposure=DIRECT`）。`RevertConfirmRail` 不由它注册，随 `rails()` 交给宿主 |
+| `before_invoke` | 认领工作区锁；轮号 +1；把待写入的撤销说明追加进上下文并清空（D-10）；重新给工具加声明参数（工具可能被重载）；首轮在后台建立基线 |
 | `before_tool_call` | 判定是否会写（§5.11 判定）；会写则：等待基线 → 扫描（把基线之后的变化记为外部改动并更新基线）→ 读包列表 → 备份声明的外部路径 → 写意图记录 |
 | `after_tool_call` / `on_tool_exception` | 再扫描与读包列表，算出改动，生成撤销方式，写完成记录；工具失败也记录已发生的改动 |
-| `after_invoke` | 本轮操作整理为 `RoundView`，发 `ROUND_READY` 事件 |
+| `after_invoke` | 保存基线；本轮操作整理为 `RoundView`，发 `ROUND_READY` 事件 |
 
 #### 5.2.2 关键函数
 
 | 函数 / 所属模块 | 签名 | 职责 | 约束 |
 | --- | --- | --- | --- |
 | `revert.planning.closure` | `closure(records: list[OperationRecord], selected: set[int]) -> list[OperationRecord]` | 计算连带项（§5.11） | 纯函数；结果按操作号降序 |
-| `revert.planning.conflicts` | `conflicts(plan_ops, current: Manifest) -> list[str]` | 找出"之后被修改过"的路径（D-07） | 纯函数 |
-| `revert.workspace.WorkspaceSnapshot.diff` | 复用第一版 | 两份清单的差 | 只读 |
+| `revert.planning.blockers` | `blockers(record: OperationRecord, has_object) -> list[str]` | 一个操作撤不了的原因（灰显） | 纯函数 |
+| `RevertManager._build_plan`（内部） | — | 找出"之后被修改过"的路径（D-07）：撤销单里每个路径取最新相关操作的改后状态，与当前扫描或外部路径内容（`external.changed_since`）比较 | 只读 |
+| `revert.workspace.changed_paths` | `changed_paths(before: Manifest, after: Manifest) -> dict[str, tuple[Entry \| None, Entry \| None]]` | 两份清单的差 | 纯函数 |
 | `revert.dependencies.*` | 复用第一版 `list_packages`、`diff_packages`、`restore_environment`、`global_revert` | 包列表与撤销命令 | 同步函数，调用方放入线程 |
 
 ### 5.3 接口与消息契约
@@ -339,39 +343,43 @@ flowchart LR
 | --- | --- | --- | --- |
 | `RevertManager.list_rounds` | 宿主界面、CLI | `RoundView[]` | — |
 | `RevertManager.plan_revert` → `apply_revert` | 宿主界面、CLI | 撤销单 → 人确认 → `RevertResult` | 会话正在运行、操作不存在、计划已过期时拒绝 |
-| `revert_operations(op_ids: list[int], reason: str)` | 模型 | 中断请求确认；同意后返回撤销说明文本 | 人拒绝时返回"人拒绝了撤销"，不执行 |
-| `RevertEvent(kind=ROUND_READY \| REVERT_APPLIED \| REVERT_PARTIAL \| STORAGE_LOW, session_id, round, detail)` | `on_event` | 单向通知 | 监听器异常只记日志 |
+| `list_revertible_operations(rounds: int = 5)` | 模型 | 最近几轮的操作，每项一行：可撤与撤销方式 / 灰显原因 / 已被谁撤销 | — |
+| `revert_operations(op_ids: list[int], reason: str)` | 模型 | 中断请求确认；同意后返回撤销说明文本 | 人拒绝时返回拒绝说明，不执行；编号不存在或灰显时直接拒绝，不打扰人 |
+| `RevertEvent(kind, session_id, round, detail, round_view, result)`，`kind` 为 `ROUND_READY` \| `REVERT_APPLIED` \| `REVERT_PARTIAL` \| `UNAVAILABLE` | `on_event` | 单向通知；`ROUND_READY` 附本轮 `RoundView`，撤销事件附 `RevertResult`；`STORAGE_LOW` 未实现 | 监听器异常只记日志 |
 
-确认中断的内容（模型发起时展示给人）与人发起时的确认框相同，字段来自 `RevertPlan`：
+人发起时宿主展示撤销单；模型发起时，确认中断的 `message` 是撤销单的文字版，`metadata["revert_plan"]` 是完整的 `RevertPlan`，
+`ui_options` 只有同意（`allow_once`）、拒绝（`reject`）两项。`RevertPlan` 的字段：
 
 | 字段 | 含义 |
 | --- | --- |
-| `ops` | 要撤的操作（含连带项，标出哪些是连带进来的） |
-| `files_write` / `files_delete` | 写回或删除的工作区路径 |
+| `plan_id`、`initiator`、`reason` | 撤销单号；发起方；模型给的理由 |
+| `selected` | 被选中的操作号 |
+| `operations` | 要撤的操作，按操作号降序（`PlannedOperation`：`op_id`、`round`、`tool_name`、`args_summary`；`pulled_in` 表示连带进来；`actions`；`blockers` 为撤不了的部分及原因） |
+| `operations[].actions` | 每个动作（`RevertAction`）：`action_id`（如 `"7:1"`）、`kind`（`stop` / `command` / `remove_env` / `restore_env` / `write` / `delete` / `external`）、`target`、`detail`；执行后填 `outcome` 与 `message` |
 | `changed_after` | 之后被修改过的路径（默认不写回） |
-| `commands` | 要执行的命令（卸载/装回、模型给的撤销命令），可逐条取消 |
-| `external` / `processes` | 写回的外部路径、要停止的进程 |
-| `not_revertible` | 撤销单中无法撤销的部分及原因 |
+| `signature` | 撤销单内容的摘要，执行前重算比较 |
 
-`RevertApproval(plan_id, include_changed_paths: list[str] = [], cancelled_command_ids: list[str] = [])`：人默认接受文件写回与命令，
-可额外勾选冲突文件、取消个别命令；取消的命令和跳过的冲突文件在结果里记为"未撤销"。
+`RevertApproval(plan_id: str, include_changed: list[str] = [], cancelled_actions: list[str] = [])`：人默认接受全部动作；
+`include_changed` 列出 `changed_after` 中仍要覆盖的路径，`cancelled_actions` 列出不执行的动作号（任何动作都可取消，通常是命令）。
+被取消的动作记 `CANCELLED`，被保留的路径记 `KEPT`，含这类动作的操作不算已撤销。未知字段直接报错，避免拼错字段名时人的取舍被静默忽略。
 
 ### 5.4 配置与能力控制
 
-- 默认关闭；宿主构造 `RevertManager` 并注册 `rail()` 即开启，与第一版 `RecoverableHarness` 的接入方式相同。
-- CLI：`openjiuwen chat --revert` 或 `OPENJIUWEN_REVERT=1`。
-- `model_tool=False` 时不向模型暴露 `revert_operations`，只保留人发起。
-- 依赖目录名单、构建产物名单、对外命令名单、单文件上限、存储上限可配置，缺省值同第一版。
+- 默认关闭；宿主构造 `RevertManager` 并注册 `rails()` 返回的全部 rail 即开启。只注册 `rail()` 时没有确认 rail，
+  模型调用 `revert_operations` 一律返回"未经确认"，只剩人发起的撤销。
+- CLI：`openjiuwen chat --revert` 或 `OPENJIUWEN_REVERT=1`（I-07，未实现）。
+- `model_tool=False` 时不向模型暴露两个撤销工具，`rails()` 也只返回记录 rail，只保留人发起。
+- 依赖目录名单、构建产物名单、对外命令名单、单文件上限、是否克隆可通过构造参数配置，缺省值同第一版；存储上限未实现（§5.11）。
 
 ### 5.5 数据模型与事实归属
 
 | 数据 | 语义 | 权威位置 | 创建、更新与释放 |
 | --- | --- | --- | --- |
-| `OperationRecord` | 一次工具调用：`op_id`、`round`、`tool_name`、`args_summary`、类别、状态、`changes`、撤销方式、`revertible` / `reason`、`revert_of`（若本身是撤销）、`reverted_by` | kv `revert:<会话>:op:<12 位号>` | `before_tool_call` 写意图，`after_*` 写完成；被撤销时填 `reverted_by` |
-| `Change` | 一个对象的改动：`kind`（path / package / global_package / external / process）、`key`、`before`、`after` | 内嵌于 `OperationRecord` | 同上 |
-| 文件内容 | 改前、改后的字节 | `objects/<工作区键>/<sha256>` | 扫描时写入；不再被任何记录引用时清理 |
-| 基线清单 | 最近一次扫描结果 | kv `revert:workspace:<工作区键>:baseline` | 每次扫描更新 |
-| `RoundView` | 轮号、用户输入摘要、操作号列表 | kv `revert:<会话>:round:<n>` | `before_invoke` 创建，`after_invoke` 完成 |
+| `OperationRecord` | 一次工具调用：`op_id`、`round`、`tool_name`、`args_summary`、类别、状态、`changes`、撤销方式、`revert_of`（若本身是撤销）、`initiator`、`reverted_by`。能否撤与原因不存，在 `OperationView` 中按 `planning.blockers` 计算 | kv `revert:<会话>:op:<12 位号>` | `before_tool_call` 写意图，`after_*` 写完成；被撤销时填 `reverted_by` |
+| `Change` | 一个对象的改动：`kind`（`path` / `package` / `environment` / `global` / `external` / `process`）、`key`、`before`、`after` | 内嵌于 `OperationRecord` | 同上 |
+| 文件内容 | 改前、改后的字节 | `objects/<工作区键>/<sha256 前两位>/<sha256>` | 扫描时写入；清理未实现（§5.11） |
+| 基线清单 | 最近一次扫描结果 | kv `revert:workspace:<工作区键>:baseline` | 内存中每次扫描更新，每轮结束存入 kv |
+| `RoundRecord`（清单视图为 `RoundView`） | 轮号、用户输入前 200 字、起止时间 | kv `revert:<会话>:round:<6 位号>` | `before_invoke` 创建，`after_invoke` 填结束时间 |
 | `RevertPlan` / `RevertResult` | 撤销单与执行结果 | kv `revert:plan:<id>` | `plan_revert` 创建，`apply_revert`/`decline_revert` 更新 |
 | 待写入的说明 | 人发起撤销后、下一轮之前的说明文本 | kv `revert:<会话>:notes` | `apply_revert` 追加，下一轮 `before_invoke` 写入上下文后清空 |
 
@@ -383,7 +391,7 @@ flowchart LR
    {"kind": "path", "key": "report.md",  "before": null,               "after": ["f", "9f2c…", 2048]},
    {"kind": "path", "key": "data/a.csv", "before": ["f", "e489…", 160], "after": ["f", "71aa…", 412]}
  ],
- "revertible": true, "revert_of": null, "reverted_by": null}
+ "revert_of": [], "reverted_by": null}
 ```
 
 ### 5.6 状态与生命周期
@@ -391,7 +399,7 @@ flowchart LR
 | 当前状态 | 输入 / 条件 | 下一状态 | 非法或重复操作 |
 | --- | --- | --- | --- |
 | 操作：意图 | 工具返回或抛错 | 已完成（可撤 / 灰显） | 进程在此状态中途退出：重启后记为"结果未知"，灰显 |
-| 操作：已完成（可撤） | 某撤销单执行它成功 | 已撤销（`reverted_by` 指向撤销操作） | 已撤销的操作再次被选中：拒绝，提示去撤销它的撤销项 |
+| 操作：已完成（可撤） | 某撤销单执行它成功 | 已撤销（`reverted_by` 指向撤销操作） | 已撤销的操作再次被选中：拒绝（"已被 #m 撤销"）；撤销记录本身也不能选（D-08） |
 | 撤销单：已计划 | 人确认 / 拒绝 | 执行中 / 已作废 | 计划之后又有新操作改了相关对象：确认时重算，有变化则要求重新确认 |
 | 撤销单：执行中 | 全部动作结束 | 完成 / 部分完成 | 进程中途退出：见 §5.8 |
 
@@ -399,8 +407,8 @@ flowchart LR
 
 #### 5.7.1 记录一次会写的调用（#8）
 
-1. `before_tool_call`：扫描工作区，只读大小、修改时间、inode 变了的文件，新内容存入仓库；若与基线不同，差异记为一条
-   "外部改动"（不是清单项，只用于 D-07 判定）。读依赖环境与全局包的指纹，变了才读完整列表。备份声明的外部路径。写意图记录。
+1. `before_tool_call`：写意图记录；扫描工作区，只读大小、修改时间、inode 变了的文件，新内容存入仓库，扫描结果成为新的基线
+   （调用之间别人造成的差异不单独记录，D-07 在计划时直接比较现状）。读依赖环境的指纹，变了才读完整列表；全局包命令先列全局包。备份声明的外部路径。
 2. 工具执行。
 3. `after_tool_call`：再扫描，前后两份清单的差就是 `changes`：`report.md` 新增、`data/a.csv` 修改。包列表若有差（#7），
    生成撤销命令；模型给了 `reverse_command`（#9）则记录；属于对外命令（#10）则标灰显。写完成记录，更新基线。
@@ -415,7 +423,8 @@ flowchart LR
    并核对包列表回到改前状态。
 4. 写入撤销操作（如 #11，`revert_of=[8, 7]`），在 #7、#8 上填 `reverted_by=11`；登记说明；发 `REVERT_APPLIED`。
 5. 下一轮 `before_invoke` 把说明追加进上下文：
-   `[撤销] 用户撤销了第 3 轮的 #8（删除 report.md，写回 data/a.csv）和 #7（pip uninstall -y requests 成功）。这些操作的效果已不存在。`
+   `[撤销] 用户撤销了下列操作。已撤销的操作留下的效果已不存在，之后不要再依赖它们：`，其后每个操作一行，
+   如 `- 第 3 轮 #8 bash: python gen.py — 已撤销：写回 data/a.csv；删除 report.md`。
 
 #### 5.7.3 撤销之后
 
@@ -435,8 +444,8 @@ flowchart LR
 - 记录意图失败（存储不可写、扫描出错）：拒绝本次工具调用并返回错误，保证没有未记录的写入（G-05，P-03）。
 - 单项撤销失败（命令返回非 0、文件写不进去、包列表核对不一致）：该项记为失败；共享对象的其余项跳过；其他项继续；结果为"部分完成"，
   失败原因进说明（G-04）。
-- 执行中进程退出：每个操作的撤销完成后立即写回其状态，撤销单标"执行中"。重启后撤销单标"中断"，已完成的项保持已撤销，
-  未完成的项回到可撤状态，由人重新发起；不自动重跑命令，避免重复执行。
+- 执行中进程退出：每个操作的撤销完成后立即写回其状态，撤销单标"执行中"。重启后撤销单停在"执行中"、不能再执行，
+  已完成的项保持已撤销，未完成的项仍可撤，由人重新计划；不自动重跑命令，避免重复执行。
 - 确认后、执行前对象又被改动：`apply_revert` 重算撤销单，与确认时不一致则拒绝并要求重新确认。
 - 撤销命令的安全检查：执行前经过 `check_injection` 与权限引擎；被拒绝则该项失败，原因写明。
 
@@ -454,8 +463,9 @@ flowchart LR
 
 ### 5.11 专项设计
 
-**会写判定**：按声明表类别：`none`（只读）不扫描；`reversible`、`irreversible`、`unknown` 及未登记的工具都扫描。
-bash 与代码执行按每次调用的 `side_effect` 声明；对外命令名单覆盖为不可逆但仍扫描（不可逆的命令也可能改工作区文件）。
+**会写判定**：不记录的只有名单 `UNTRACKED_TOOLS`（读、搜索、计划、记忆写入、两个撤销工具）和服务器标了只读的 MCP 工具；
+其余调用都扫描，包括声明为 `none` 的文件工具（`none` 表示工作区外没有效果，工作区内的改动靠扫描发现）。
+bash 与代码执行按每次调用的 `side_effect` 声明判断能否撤；对外命令名单覆盖为不可逆但仍扫描（不可逆的命令也可能改工作区文件）。
 
 **连带算法**：从选中集合出发，对每个被选中操作的每个对象，把操作号更大、未撤销、改了同一对象的操作加入集合，直到不再增加；
 结果按操作号降序执行。对象键：工作区路径按路径；包按"环境 + 包名"；全局包按"管理器 + 包名"；外部路径按绝对路径。
@@ -463,9 +473,9 @@ bash 与代码执行按每次调用的 `side_effect` 声明；对外命令名单
 
 **冲突判定（D-07）**：对撤销单中每个工作区路径，取"撤销单里对它的最新操作"的改后状态，与当前扫描结果比较；不同即"之后被修改过"。
 
-**存储**：每条可撤或已撤操作引用的改前、改后内容都保留，直到会话删除或人清理。总量超过上限（缺省 100 GB）或磁盘剩余低于 20% 时
+**存储**（未实现，待办）：每条可撤或已撤操作引用的改前、改后内容都保留，直到会话删除或人清理。总量超过上限（缺省 100 GB）或磁盘剩余低于 20% 时
 只发 `STORAGE_LOW`，不自动删除（沿用第一版 D-11）。提供 `prune(session_id, before_round)` 清理早期轮：
-被清理轮的操作变为灰显"备份已清理"。
+被清理轮的操作变为灰显"备份已清理"。目前内容只增不减，`STORAGE_LOW` 与 `prune` 都还没有。
 
 **提示词**：bash 与代码执行的声明参数说明沿用第一版 v2 措辞；新增 `revert_operations` 工具描述，说明它需要人确认、只能撤清单中的操作号。
 
@@ -552,6 +562,7 @@ bash 与代码执行按每次调用的 `side_effect` 声明；对外命令名单
 | 2026-11-30 | 需求方（会话讨论） | 设计初稿评审（含 P-01–P-03 与 §5.8 的默认处理） | 批准，开始开发 | status 改为 in-development，移入 designs/active |
 | 2026-11-30 | 需求方（会话讨论） | 撤销能否再撤 | 改为不能再撤，推翻第三批的重做选择 | D-08、R-08、§5.7.3、V-06、V-14 |
 | 2026-12-07 | 需求方（会话讨论） | 命名 | undo 改名为 revert（与 git revert 同义：任选操作反转、新记一条、历史不改写）；中文"撤销"与文档编号不变 | 全文标识符；对照表见 F_20261130_0350_tool-undo |
+| 2026-12-07 | 外部检视（codex）与自查 | 接口段落与实现不一致 | 按实现修正：确认参数 `include_changed` / `cancelled_actions`、注册 `rails()`、工具参数 `op_ids` / `reason`、`apply_revert` / `decline_revert` 签名、事件种类、撤销单字段、数据位置、会写判定、崩溃后状态；CLI、存储上限、清理标为未实现 | §2 场景表、§5.2–§5.8、§5.11 |
 
 ## 11. 参考与交接
 

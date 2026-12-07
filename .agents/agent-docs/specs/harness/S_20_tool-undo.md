@@ -76,7 +76,7 @@ files:
 | `rail() -> RevertRail` | 只取记录 rail |
 | `async list_rounds(session_id, *, limit=None) -> list[RoundView]` | 新轮在前；每轮只含 `planning.listed` 为真的操作 |
 | `async plan_revert(session_id, op_ids, *, initiator=HUMAN, reason="") -> RevertPlan` | 见不变量 4–7；所选操作不存在、已撤销或有 blockers 时抛 `BaseError` |
-| `async apply_revert(approval, *, round_number=None) -> RevertResult` | 见不变量 4、7–9；返回含每个动作结果与给模型的 `note` |
+| `async apply_revert(approval, *, round_number=None) -> RevertResult` | 见不变量 4、7–9；返回含每个动作结果与给模型的 `note`。`RevertApproval(plan_id, include_changed=[], cancelled_actions=[])` 拒绝未知字段（拼错字段名时报错，而不是丢掉人的取舍） |
 | `async decline_revert(plan_id) -> RevertPlan` | 撤销单作废 |
 | `bind_workspace(root, *, sandboxed, kept_dirs=frozenset())` / `check_workspace(root)` | 由 rail 调用；沙箱中不扫描文件 |
 | `release_session(session_id) -> bool` / `async delete_session(session_id)` | 让出工作区；删除会话记录（内容仓库保留） |
