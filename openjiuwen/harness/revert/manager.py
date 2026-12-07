@@ -237,7 +237,7 @@ class RevertManager:
         return self._model_tool
 
     def rail(self) -> RevertRail:
-        """The recording rail; register it, and :meth:`rails` when the model may ask for revert."""
+        """The recording rail; register it, and :meth:`rails` when the model may ask for a revert."""
         return self._rail
 
     def rails(self) -> list:
@@ -307,7 +307,7 @@ class RevertManager:
                 card.parallel_safe = False  # The scans around a call must not see another call's changes.
 
     def release_session(self, session_id: str) -> bool:
-        """Let another session have revert in this workspace; False when ``session_id`` did not hold it."""
+        """Let another session record and revert in this workspace; False when ``session_id`` did not hold it."""
         return self._workspace_lock is not None and self._workspace_lock.release(session_id)
 
     async def delete_session(self, session_id: str) -> None:
