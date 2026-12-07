@@ -16,7 +16,7 @@ import time
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from openjiuwen.harness.revert.effects import EffectCategory
 
@@ -226,6 +226,10 @@ class RevertPlan(BaseModel):
 
 
 class RevertApproval(BaseModel):
+    """A person's answer to a plan. Unknown fields are refused: a misspelled one would silently drop their choices."""
+
+    model_config = ConfigDict(extra="forbid")
+
     plan_id: str
     include_changed: list[str] = Field(default_factory=list)
     """Paths in ``changed_after`` to overwrite anyway."""
