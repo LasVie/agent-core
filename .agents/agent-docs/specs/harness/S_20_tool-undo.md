@@ -25,7 +25,7 @@ files:
 | 关联模块 | `openjiuwen/harness/revert/`（`manager.py` / `rail.py` / `tool.py` / `planning.py` / `models.py` / `store.py` / `workspace.py` / `manifest.py` / `objects.py` / `effects.py` / `dependencies.py` / `external.py` / `processes.py` / `lock.py`） |
 | 关联设计 | `D-20261129-1937-tool-undo` |
 | 关联 feature | `F_20261130_0350_tool-undo` |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-08 |
 
 ## 范围 / 边界
 
@@ -64,6 +64,11 @@ files:
 12. **模型的撤销必经人确认**：`revert_operations` 每次调用都由 `RevertConfirmRail` 先 `plan_revert(initiator=MODEL)`，以撤销单发起确认中断
     （`InterruptRequest.metadata["revert_plan"]`；`ui_options` 只给 `allow_once`、`reject` 两项，宿主不提供"记住"），不适用自动确认；人批准后 rail 把撤销单号写进调用参数，工具才 `apply_revert`；人拒绝时作废撤销单、不执行工具。
     编号不存在或灰显时直接拒绝调用，不打扰人。模型发起的撤销说明只作为工具结果返回，不进待写说明。
+13. **没有结果的调用照样列出、不可撤销**：`status=INTENDED` 的记录不论 `changes` 是否为空都在清单中（`planning.listed`），因为它可能改了东西却没来得及记录。
+    记录它的管理器正在执行它（`_inflight`）时视为仍在运行：`OperationView.interrupted=False`，理由 `it is still running`；
+    否则视为已中断：`interrupted=True`，理由 `planning.INTERRUPTED`。被取消的调用不会触发调用后回调，所以外层 `AFTER_INVOKE` 结束本轮时清掉本会话的执行中标记；
+    进程退出后新管理器没有这些标记，读到的同一条记录即为已中断。已中断的调用不推断改动（`files`、`revert` 为空），直接选中时被拒绝，也不会被连带（它没有对象）。
+    "仍在运行"只有记录它的管理器知道：另一个管理器在调用进行中读同一份存储会把它看成已中断。工作区锁保证同一目录同时只有一个管理器记录（见 10）。
 
 ## 接口契约
 
@@ -74,7 +79,7 @@ files:
 | `RevertManager(*, kv_store=None, storage_dir=None, workspace_root=None, dependency_dirs=..., build_output_dirs=..., file_size_cap=1<<30, use_clones=True, declarations=None, outward_commands=..., on_event=None, model_tool=True)` | 缺省 kv 为 `storage_dir/revert.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/revert`。`workspace_root` 指定扫描目录，缺省为 agent 工作区 |
 | `rails() -> list` | 要注册到 DeepAgent 的全部 rail：`RevertRail`，`model_tool` 为真时再加 `RevertConfirmRail` |
 | `rail() -> RevertRail` | 只取记录 rail |
-| `async list_rounds(session_id, *, limit=None) -> list[RoundView]` | 新轮在前；每轮只含 `planning.listed` 为真的操作 |
+| `async list_rounds(session_id, *, limit=None) -> list[RoundView]` | 新轮在前；每轮只含 `planning.listed` 为真的操作：改过东西、作用于工作区外，或还没有结果（见不变量 13） |
 | `async plan_revert(session_id, op_ids, *, initiator=HUMAN, reason="") -> RevertPlan` | 见不变量 4–7；所选操作不存在、已撤销或有 blockers 时抛 `BaseError` |
 | `async apply_revert(approval, *, round_number=None) -> RevertResult` | 见不变量 4、7–9；返回含每个动作结果与给模型的 `note`。`RevertApproval(plan_id, include_changed=[], cancelled_actions=[])` 拒绝未知字段（拼错字段名时报错，而不是丢掉人的取舍） |
 | `async decline_revert(plan_id) -> RevertPlan` | 撤销单作废 |
@@ -88,7 +93,7 @@ files:
 | `BEFORE_INVOKE`（外层） | 10000 | 认领工作区、轮号 +1、写入待写说明、后台建立首次扫描；失败以 `AbortError` 中止本轮 |
 | `BEFORE_TOOL_CALL`（内层） | 1 | 在其他 rail 决定调用会运行之后记录意图并扫描 |
 | `AFTER_TOOL_CALL` / `ON_TOOL_EXCEPTION`（内层） | 1000000 | 在其他 rail 改写结果之前扫描并完成记录 |
-| `AFTER_INVOKE`（外层） | 1 | 保存最新扫描为基线、发 `ROUND_READY`（附本轮 `RoundView`） |
+| `AFTER_INVOKE`（外层） | 1 | 清掉本会话的执行中标记（不变量 13）、保存最新扫描为基线、发 `ROUND_READY`（附本轮 `RoundView`） |
 
 ### 模型工具（`harness/revert/tool.py`）
 
@@ -114,9 +119,10 @@ files:
 
 | 数据 | 键 / 位置 | 说明 |
 |---|---|---|
-| `OperationRecord` | `revert:<会话>:op:<12 位号>`，序号 `revert:<会话>:op_seq` | `changes`、`revert_tool`/`revert_args`、`generated_revert`/`generated_cannot`、`packages_before`、`external_backups`、`pid`/`pid_started`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为结果未知 |
+| `OperationRecord` | `revert:<会话>:op:<12 位号>`，序号 `revert:<会话>:op_seq` | `changes`、`revert_tool`/`revert_args`、`generated_revert`/`generated_cannot`、`packages_before`、`external_backups`、`pid`/`pid_started`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为已中断、结果未知（不变量 13） |
 | `Change` | 内嵌 | `PATH`（值为清单条目列表）、`PACKAGE`、`ENVIRONMENT`（`"present"`/`None`）、`GLOBAL`（`<manager>::<name>`）、`EXTERNAL`、`PROCESS` |
 | `RoundRecord` | `revert:<会话>:round:<6 位号>`，`revert:<会话>:round_seq` | 轮号、用户输入前 200 字、起止时间 |
+| `RoundView` / `OperationView` | `list_rounds` 计算，不存储 | 每个操作：`status`、`revertible`、`reason`、`interrupted`、`reverted_by`、`revert_of`、`files`、`revert`；宿主按 `interrupted` 区分已中断与仍在运行 |
 | `RevertPlan` | `revert:plan:<id>` | `selected`、`operations`（降序）、`changed_after`、`signature`、`status`、`revert_op_id` |
 | 待写说明 | `revert:<会话>:notes` | 下一轮开始时取走 |
 | 基线清单 | `revert:workspace:<工作区键>:baseline` | 每轮结束保存，下次进程复用其 stat 缓存 |
