@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from pydantic import ValidationError
 
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.store.kv.in_memory_kv_store import InMemoryKVStore
@@ -317,3 +318,11 @@ async def test_a_plan_whose_files_changed_before_confirmation_is_refused(tmp_pat
     again = await um.plan_revert("s1", [1])
     assert again.changed_after == ["data/a.csv"]
 
+
+def test_an_approval_with_a_misspelled_field_is_refused():
+    with pytest.raises(ValidationError, match="include_changed_paths"):
+        RevertApproval(plan_id="p1", include_changed_paths=["data/a.csv"])
+    with pytest.raises(ValidationError, match="cancelled_command_ids"):
+        RevertApproval(plan_id="p1", cancelled_command_ids=["7:1"])
+    approval = RevertApproval(plan_id="p1", include_changed=["data/a.csv"], cancelled_actions=["7:1"])
+    assert approval.cancelled_actions == ["7:1"], "the person's choice is kept, not dropped"
