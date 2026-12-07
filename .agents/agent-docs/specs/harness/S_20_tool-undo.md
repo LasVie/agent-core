@@ -13,6 +13,7 @@ files:
 - openjiuwen/harness/revert/models.py
 - openjiuwen/harness/revert/store.py
 - openjiuwen/harness/revert/tool.py
+- openjiuwen/harness/revert/dependencies.py
 ---
 
 # S_20 工具操作撤销（记录、撤销单与确认后执行）
@@ -69,6 +70,11 @@ files:
     否则视为已中断：`interrupted=True`，理由 `planning.INTERRUPTED`。被取消的调用不会触发调用后回调，所以外层 `AFTER_INVOKE` 结束本轮时清掉本会话的执行中标记；
     进程退出后新管理器没有这些标记，读到的同一条记录即为已中断。已中断的调用不推断改动（`files`、`revert` 为空），直接选中时被拒绝，也不会被连带（它没有对象）。
     "仍在运行"只有记录它的管理器知道：另一个管理器在调用进行中读同一份存储会把它看成已中断。工作区锁保证同一目录同时只有一个管理器记录（见 10）。
+14. **依赖包只撤销本次调用改过的**：调用改变已有环境时，记录每个变化的包（`PACKAGE` 改动，键 `<env>::<name>`，值为调用前后的版本）。
+    虚拟环境和 npm 项目（`dependencies.by_list`）撤销时只处理这些包：有调用前版本的装回该版本，调用前没有的卸载，已经是调用前状态的跳过，
+    其余包一概不动；执行后重读环境核对，不一致则该动作记 `FAILED`。所以之后独立安装的其他包既不被连带（见 5），也不被卸载。
+    pnpm/yarn 项目只能按锁文件、conda 环境只能按修订号整体恢复。之后改过同一锁文件（工作区路径）或同一修订号（键 `<env>::`）的调用会被连带，
+    列在撤销单上。npm 不带 `--no-save` 安装时会改 `package.json` 与 `package-lock.json`，两次安装因此按文件相关，同样被连带。
 
 ## 接口契约
 
@@ -112,7 +118,8 @@ files:
 
 单个操作内依次执行：`STOP`（按 pid 停止所在进程组，pid 与自身同组时只停该进程，并核对启动时间）→ `COMMAND`（声明的撤销命令或撤销工具、
 由全局包列表生成的命令；shell 命令先过 `check_injection`，再用已挂载 `PermissionInterruptRail` 的 `engine` 按全局策略复查，`DENY` 则不执行）→
-`WRITE`/`DELETE`（写回改前内容或删除，目录只在为空时删除）→ `REMOVE_ENV`/`RESTORE_ENV`（按改前包列表重装）→ `EXTERNAL`（写回外部路径备份）。
+`WRITE`/`DELETE`（写回改前内容或删除，目录只在为空时删除）→ `REMOVE_ENV`/`RESTORE_ENV`（见不变量 14）→ `EXTERNAL`（写回外部路径备份）。
+`RESTORE_ENV` 的 `detail` 写明逐包变化，例如 `foo 1.1 → 1.0`、`uninstall bar 2.0`；整体恢复的环境写 `the whole environment, as before the call: …`。
 命令与工具在 agent 的执行环境中直接调用，不经过模型与 rail。`RevertApproval.cancelled_actions` 中的动作记 `CANCELLED`。
 
 ## 数据结构
