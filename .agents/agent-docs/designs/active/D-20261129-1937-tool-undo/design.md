@@ -85,7 +85,7 @@ core 的空状态写入要修、swarm 的聊天记录要按时间截断并同步
 ## 3. 设计约束、假设与待决问题
 
 - 已确认约束与依赖：
-  - 只用 core 与 harness 的已有扩展点：rail 的 `BEFORE_INVOKE / AFTER_INVOKE / BEFORE_TOOL_CALL / AFTER_TOOL_CALL /
+  - 只用 core 与 harness 的已有扩展点：rail 的 `BEFORE_INVOKE / AFTER_INVOKE / ON_USER_MESSAGE / BEFORE_TOOL_CALL / AFTER_TOOL_CALL /
     ON_TOOL_EXCEPTION`（`deep_agent.py` 的 `_BRIDGE_EVENTS`、`_OUTER_ONLY_EVENTS` 已含这些事件）、
     `ConfirmInterruptRail`（`rails/interrupt/confirm_rail.py`）、`ToolCard.parallel_safe`（`core/foundation/tool/base.py`）、
     `check_injection`（`tools/shell/bash/_security.py`）。
@@ -222,8 +222,10 @@ flowchart LR
 
 #### D-10 撤销结果如何进入上下文（默认项）
 
-- 选择与依据：人发起的撤销在下一轮 `BEFORE_INVOKE` 追加一条用户消息（带来源标记），例如
+- 选择与依据：人发起的撤销在下一轮追加一条用户消息（带来源标记），例如
   `[撤销] 第 3 轮的 #7 已撤销：pip uninstall -y requests 成功`；多次撤销累积成一条。模型发起的撤销把同样的说明作为工具结果返回。
+  写入时机是 ReAct 为本轮加载上下文之后、本轮输入写入之前（内层 `ON_USER_MESSAGE`）；说明写进上下文并保存后才出队，失败时本轮中止、说明留待下一轮。
+  （2026-12-08 修订：原为外层 `BEFORE_INVOKE`，见 §10。）
 - 代价与成立条件：两轮之间的撤销，模型要到下一轮才知道。
 - 实现体现：§5.7.2。
 - 确认依据：讨论中以默认项提出，需求方未反对。
@@ -322,7 +324,8 @@ flowchart LR
 | 回调 | 行为 |
 | --- | --- |
 | `init(agent)` | 给 bash、代码执行工具卡片加声明参数（`side_effect`、`reverse_command`、`external_paths`）；把会写的工具卡片标为 `parallel_safe=False`（D-05）；开启模型工具时注册 `list_revertible_operations`、`revert_operations` 两个工具（`exposure=DIRECT`）。`RevertConfirmRail` 不由它注册，随 `rails()` 交给宿主 |
-| `before_invoke` | 认领工作区锁；轮号 +1；把待写入的撤销说明追加进上下文并清空（D-10）；重新给工具加声明参数（工具可能被重载）；首轮在后台建立基线 |
+| `before_invoke` | 认领工作区锁；轮号 +1；重新给工具加声明参数（工具可能被重载）；首轮在后台建立基线 |
+| `on_user_message` | 把上下文里还没有的待写说明（按 id 判断）追加进本轮上下文，保存后出队（D-10）；失败则中止本轮，说明留在队列 |
 | `before_tool_call` | 判定是否会写（§5.11 判定）；会写则：等待基线 → 扫描（把基线之后的变化记为外部改动并更新基线）→ 读包列表 → 备份声明的外部路径 → 写意图记录 |
 | `after_tool_call` / `on_tool_exception` | 再扫描与读包列表，算出改动，生成撤销方式，写完成记录；工具失败也记录已发生的改动 |
 | `after_invoke` | 保存基线；本轮操作整理为 `RoundView`，发 `ROUND_READY` 事件 |
@@ -381,7 +384,7 @@ flowchart LR
 | 基线清单 | 最近一次扫描结果 | kv `revert:workspace:<工作区键>:baseline` | 内存中每次扫描更新，每轮结束存入 kv |
 | `RoundRecord`（清单视图为 `RoundView`） | 轮号、用户输入前 200 字、起止时间 | kv `revert:<会话>:round:<6 位号>` | `before_invoke` 创建，`after_invoke` 填结束时间 |
 | `RevertPlan` / `RevertResult` | 撤销单与执行结果 | kv `revert:plan:<id>` | `plan_revert` 创建，`apply_revert`/`decline_revert` 更新 |
-| 待写入的说明 | 人发起撤销后、下一轮之前的说明文本 | kv `revert:<会话>:notes` | `apply_revert` 追加，下一轮 `before_invoke` 写入上下文后清空 |
+| 待写入的说明 | 人发起撤销后、下一轮之前的说明，id 为撤销单号 | kv `revert:<会话>:notes` | `apply_revert` 追加；下一轮 `on_user_message` 写进上下文并保存后移除 |
 
 例子中 #8 的记录（节选）：
 
@@ -422,9 +425,10 @@ flowchart LR
 3. 在一次"撤销操作"的前后扫描之间，按操作号从大到小执行：#8 删除 `report.md`、写回 `data/a.csv`；#7 执行 `pip uninstall -y requests`
    并核对包列表回到改前状态。
 4. 写入撤销操作（如 #11，`revert_of=[8, 7]`），在 #7、#8 上填 `reverted_by=11`；登记说明；发 `REVERT_APPLIED`。
-5. 下一轮 `before_invoke` 把说明追加进上下文：
-   `[撤销] 用户撤销了下列操作。已撤销的操作留下的效果已不存在，之后不要再依赖它们：`，其后每个操作一行，
-   如 `- 第 3 轮 #8 bash: python gen.py — 已撤销：写回 data/a.csv；删除 report.md`。
+5. 下一轮 `on_user_message` 把说明追加进上下文：
+   `[撤销] 用户撤销了下列操作。写明“已…”的改动已经撤掉，之后不要再依赖它们；写明“已保留”“仍然有效”的部分还在：`，
+   其后每个操作一行，如 `- 第 3 轮 #8 bash: python gen.py — 已撤销：已写回 data/a.csv（回到 #8 之前的内容）；已删除 report.md`，
+   末行 `整体结果：全部完成。`
 
 #### 5.7.3 撤销之后
 
@@ -444,6 +448,10 @@ flowchart LR
 - 记录意图失败（存储不可写、扫描出错）：拒绝本次工具调用并返回错误，保证没有未记录的写入（G-05，P-03）。
 - 单项撤销失败（命令返回非 0、文件写不进去、包列表核对不一致）：该项记为失败；共享对象的其余项跳过；其他项继续；结果为"部分完成"，
   失败原因进说明（G-04）。
+- 撤销留下了一部分：调用创建的目录里还有别的东西（保留，记"目录非空"）、之后被改过的路径按确认时的选择保留、
+  被连带的操作在工作区外有撤不回的效果。该操作记"部分撤销"，结果为"部分完成"；确认单事先标出连带原因和撤不回的效果，
+  说明逐项写出留下的部分。
+- 撤销说明写不进上下文（创建或保存上下文失败）：本轮中止，说明留在队列，下一轮重试；已在上下文里的说明按 id 不重复追加。
 - 执行中进程退出：每个操作的撤销完成后立即写回其状态，撤销单标"执行中"。重启后撤销单停在"执行中"、不能再执行，
   已完成的项保持已撤销，未完成的项仍可撤，由人重新计划；不自动重跑命令，避免重复执行。
 - 确认后、执行前对象又被改动：`apply_revert` 重算撤销单，与确认时不一致则拒绝并要求重新确认。
@@ -566,6 +574,7 @@ bash 与代码执行按每次调用的 `side_effect` 声明判断能否撤；对
 | 2026-12-07 | 需求方（会话讨论） | 命名 | undo 改名为 revert（与 git revert 同义：任选操作反转、新记一条、历史不改写）；中文"撤销"与文档编号不变 | 全文标识符；对照表见 F_20261130_0350_tool-undo |
 | 2026-12-07 | 外部检视（codex）与自查 | 接口段落与实现不一致 | 按实现修正：确认参数 `include_changed` / `cancelled_actions`、注册 `rails()`、工具参数 `op_ids` / `reason`、`apply_revert` / `decline_revert` 签名、事件种类、撤销单字段、数据位置、会写判定、崩溃后状态；CLI、存储上限、清理标为未实现 | §2 场景表、§5.2–§5.8、§5.11 |
 | 2026-12-08 | 需求方（缺陷报告） | 撤销一次包升级卸载了之后独立安装的包 | D-04 原写"按改前的包列表重装 / 卸载"，与 §5.11 按包名判断相关矛盾：连带只看包名，执行却恢复整份列表。改为只装回或卸载这次调用改过的包；pnpm/yarn、conda 仍整体恢复，靠锁文件或修订号连带 | D-04、§5.11、§9.2；`B_20261208_0123_package-revert-removes-later-install` |
+| 2026-12-08 | 需求方（缺陷报告） | 撤销结果把留下的部分算作完成；撤销说明在送达前出队 | 目录因非空保留、被连带操作的外部效果撤不回时，该操作记部分撤销、撤销单部分完成；确认单标出连带原因与撤不回的效果。说明的写入点从 `BEFORE_INVOKE` 改到 ReAct 加载上下文之后，写进并保存后才出队，按 id 去重 | D-10、§5.2.1、§5.7.2、§5.8、数据表；`B_20261208_0220_revert-result-counts-kept-parts-done`、`B_20261208_0221_revert-note-lost-before-delivery` |
 
 ## 11. 参考与交接
 
