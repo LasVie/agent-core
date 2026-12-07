@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Callable
 
+from openjiuwen.harness.revert.dependencies import shown_version
 from openjiuwen.harness.revert.effects import EffectCategory
 from openjiuwen.harness.revert.manifest import Entry, EntryKind
 from openjiuwen.harness.revert.models import Change, ChangeKind, OperationRecord, OpStatus
@@ -118,6 +119,26 @@ def path_changes(record: OperationRecord) -> list[Change]:
     return [change for change in record.changes if change.kind == ChangeKind.PATH]
 
 
+def package_changes(record: OperationRecord, env: str) -> dict[str, tuple[str | None, str | None]]:
+    """Each package the call changed in ``env``: its version before the call and after it, ``None`` when absent."""
+    prefix = env + "::"
+    return {change.key[len(prefix):]: (change.before, change.after) for change in record.changes
+            if change.kind == ChangeKind.PACKAGE and change.key.startswith(prefix) and change.key != prefix}
+
+
+def package_detail(record: OperationRecord, env: str) -> str:
+    """What putting back the call's packages in ``env`` does, such as ``foo 1.1 → 1.0, uninstall bar 2.0``."""
+    parts = []
+    for name, (before, after) in sorted(package_changes(record, env).items()):
+        if before is None:
+            parts.append(f"uninstall {name} {shown_version(after)}")
+        elif after is None:
+            parts.append(f"reinstall {name} {shown_version(before)}")
+        else:
+            parts.append(f"{name} {shown_version(after)} → {shown_version(before)}")
+    return ", ".join(parts)
+
+
 def summary(record: OperationRecord) -> list[str]:
     """What reverting the operation does, one short line per kind of action."""
     lines: list[str] = []
@@ -131,7 +152,9 @@ def summary(record: OperationRecord) -> list[str]:
         if change.kind == ChangeKind.ENVIRONMENT and change.before is None:
             lines.append(f"delete the environment {change.key}")
     envs = sorted(env for env, before in record.packages_before.items() if before is not None)
-    lines.extend(f"restore the packages of {env}" for env in envs)
+    for env in envs:
+        detail = package_detail(record, env)
+        lines.append(f"restore the packages of {env}: {detail}" if detail else f"restore the packages of {env}")
     paths = path_changes(record)
     deletes = [c.key for c in paths if c.before is None and c.after is not None]
     writes = [c.key for c in paths if c.before is not None and Entry.from_list(c.before).kind != EntryKind.DIR]

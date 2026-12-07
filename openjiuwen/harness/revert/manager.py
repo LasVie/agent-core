@@ -42,6 +42,7 @@ from openjiuwen.core.foundation.tool.mcp.base import McpToolCard
 from openjiuwen.core.sys_operation.execution_environment import ExecutionEnvironment, execution_environment_scope
 from openjiuwen.harness.revert import planning
 from openjiuwen.harness.revert.dependencies import (
+    by_list,
     diff_packages,
     env_kind,
     fingerprint,
@@ -51,6 +52,7 @@ from openjiuwen.harness.revert.dependencies import (
     list_packages,
     resolve_global,
     restore_environment,
+    restore_packages,
 )
 from openjiuwen.harness.revert.effects import (
     DEFAULT_OUTWARD_COMMANDS,
@@ -443,10 +445,14 @@ class RevertManager:
             elif Entry.from_list(change.before).kind != EntryKind.DIR or change.after is None:
                 add(ActionKind.WRITE, change.key)
         for env, before in sorted(record.packages_before.items()):
+            detail = planning.package_detail(record, env)
             if before is None:
                 add(ActionKind.REMOVE_ENV, env)
+            elif self._workspace is not None and by_list(self._workspace.root / env):
+                add(ActionKind.RESTORE_ENV, env, detail)
             else:
-                add(ActionKind.RESTORE_ENV, env)
+                whole = "the whole environment, as before the call"
+                add(ActionKind.RESTORE_ENV, env, f"{whole}: {detail}" if detail else whole)
         for backup in record.external_backups:
             if backup.error is None:
                 add(ActionKind.EXTERNAL, backup.path)
@@ -566,7 +572,7 @@ class RevertManager:
                 await asyncio.to_thread(shutil.rmtree, self._workspace.root / action.target, True)
                 action.outcome = EffectOutcome.REVERTED
             elif action.kind == ActionKind.RESTORE_ENV:
-                error = await self._restore_env(action.target, record.packages_before[action.target] or {})
+                error = await self._restore_env(record, action.target)
                 action.outcome, action.message = (
                     (EffectOutcome.FAILED, error) if error else (EffectOutcome.REVERTED, "")
                 )
@@ -580,10 +586,15 @@ class RevertManager:
                                                            check_after=not forced)
                 action.outcome, action.message = outcome, message
 
-    async def _restore_env(self, env: str, target: dict[str, str]) -> str | None:
+    async def _restore_env(self, record: OperationRecord, env: str) -> str | None:
+        """Put back the packages the call changed; an environment that cannot change by list goes back whole."""
         from openjiuwen.harness.revert.dependencies import PackageChange
 
         root = self._workspace.root
+        if by_list(root / env):
+            before = {name: old for name, (old, _new) in planning.package_changes(record, env).items()}
+            return await asyncio.to_thread(restore_packages, root, env, before)
+        target = record.packages_before[env] or {}
         current = await asyncio.to_thread(list_packages, root / env)
         diff = diff_packages(env, current, target)
         if not (diff.remove or diff.install):
@@ -1023,4 +1034,6 @@ def _action_text(action: RevertAction, cn: bool) -> str:
         ActionKind.EXTERNAL: ("写回", "put back"),
     }
     verb = verbs[action.kind][0 if cn else 1]
+    if action.kind == ActionKind.RESTORE_ENV and action.detail:  # Which packages went back, e.g. foo 1.1 → 1.0.
+        return f"{verb} {action.target}（{action.detail}）" if cn else f"{verb} {action.target} ({action.detail})"
     return f"{verb} {action.target}"

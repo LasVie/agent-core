@@ -3,9 +3,12 @@
 """Package lists of dependency environments, and the commands that restore them.
 
 Dependency directories stay out of the workspace scans. Instead each tool call
-that changes an environment records the environment's package list before it,
-and reverting the call installs and uninstalls until the environment holds that
-list again.
+that changes an environment records the environment's package list before it and
+which packages it changed. Reverting the call puts back only those packages in a
+virtual environment or an npm project, so a later install of another package
+stays. A pnpm or yarn project and a conda environment can only go back whole, to
+their lockfile or revision; a later call on them shares that lockfile or revision
+and is reverted along.
 
 Two kinds of environment are read straight from disk, without running a package
 manager:
@@ -242,6 +245,48 @@ def diff_packages(env: str, current: Packages, target: Packages) -> PackageChang
         remove=sorted(set(current) - set(target)),
         install={name: version for name, version in sorted(target.items()) if current.get(name) != version},
     )
+
+
+def shown_version(version: str) -> str:
+    """A version as people read it: without the direct source of a package installed from a path or URL."""
+    return version.split(_SOURCE, 1)[0]
+
+
+def by_list(path: Path) -> bool:
+    """Whether the environment is changed one package at a time: a virtual environment or an npm project."""
+    kind = env_kind(path)
+    return kind == "python" or (kind == "node" and node_manager(path.parent) == "npm")
+
+
+def _undo(env: str, current: Packages, before: dict[str, str | None]) -> PackageChange:
+    return PackageChange(
+        env=env,
+        remove=sorted(name for name, version in before.items() if version is None and name in current),
+        install={name: version for name, version in sorted(before.items())
+                 if version is not None and current.get(name) != version},
+    )
+
+
+def restore_packages(root: Path, env: str, before: dict[str, str | None]) -> str | None:
+    """Put back the packages one call changed; return an error, or ``None``.
+
+    ``before`` maps each package the call changed to its version before the call,
+    ``None`` when it was not installed. Other packages are not touched, and a
+    package already as it was is left alone. Only for :func:`by_list` environments.
+    """
+    path = root / env
+    change = _undo(env, list_packages(path), before)
+    if not (change.remove or change.install):
+        return None
+    error = restore_environment(root, change)
+    if error:
+        return error
+    left = _undo(env, list_packages(path), before)
+    if left.remove or left.install:
+        parts = [f"remove {n}" for n in left.remove] + \
+                [f"install {n}=={shown_version(v)}" for n, v in left.install.items()]
+        return f"the package manager left {env} different from before the call: {', '.join(parts)}"
+    return None
 
 
 def _python_steps(path: Path, change: PackageChange) -> list[list[str]] | None:
