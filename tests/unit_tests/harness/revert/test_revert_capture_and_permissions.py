@@ -2,8 +2,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Calls whose effect was not fully read, and directories whose permissions changed.
 
-- A file outside the workspace that the call wrote but that is over the size cap after the call stays
-  listed, with the reason it cannot be reverted; it is left on disk.
+- A file outside the workspace that is over the size cap after the call is still put back from its
+  backup before the call; only a later change to it cannot be named.
 - A directory that only got other permissions gets them back; the revert counts as done only once
   they read back as before.
 """
@@ -14,9 +14,7 @@ import stat
 
 import pytest
 
-from openjiuwen.core.common.exception.errors import BaseError
-from openjiuwen.harness.revert import ActionKind, EffectOutcome, OpStatus, RevertEventKind, RevertStatus
-from openjiuwen.harness.revert.tool import render_rounds
+from openjiuwen.harness.revert import ActionKind, EffectOutcome, RevertEventKind, RevertStatus
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.harness.revert.support import (  # noqa: F401
     agent,
@@ -46,7 +44,7 @@ def _notes_in(request) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_an_outside_file_over_the_cap_after_the_call_is_listed_and_not_reverted(tmp_path, runner):
+async def test_an_outside_file_over_the_cap_after_the_call_is_still_put_back(tmp_path, runner):
     ws, outside = tmp_path / "ws", tmp_path / "outside"
     ws.mkdir()
     outside.mkdir()
@@ -62,27 +60,18 @@ async def test_an_outside_file_over_the_cap_after_the_call_is_listed_and_not_rev
     assert (a.stat().st_size, b.stat().st_size) == (32, 33)
 
     listed = await ops(um)
-    assert set(listed) == {str(a), str(b)}, "both calls are listed"
     first, second = listed[str(a)], listed[str(b)]
     assert first.revertible and first.revert == [f"put back {a}"]
-    assert second.op_id == 2 and second.status == OpStatus.SUCCEEDED and not second.revertible
-    assert f"the call created {b}" in second.reason and "larger than 32 bytes" in second.reason
-    assert second.revert == [], "nothing is offered for it"
+    assert second.revertible and second.revert == [f"put back {b}"] and not second.reason
     record = {r.op_id: r for r in await um._revert_store().ops("s1")}[2]
     [backup] = record.external_backups
     assert backup.before is None and backup.after_error == "larger than 32 bytes" and not backup.after_taken
     assert [(c.kind.value, c.key) for c in record.changes] == [("external", str(b))]
-    text = render_rounds(await um.list_rounds("s1"))
-    assert f"#2 write_file: {b} — cannot be reverted: {second.reason}" in text, "the model sees it and why"
 
-    with pytest.raises(BaseError) as refused:
-        await um.plan_revert("s1", [2])
-    assert "#2 cannot be reverted" in str(refused.value) and "larger than 32 bytes" in str(refused.value)
-    assert b.read_text() == B_33
-
-    _, result = await revert(um, [1])
-    assert result.status == RevertStatus.COMPLETED and [op.op_id for op in result.operations] == [1]
-    assert not a.exists() and b.read_text() == B_33
+    b.write_text(B_33 + "mine")  # Someone changes it; with nothing recorded after the call, it cannot be named.
+    plan, result = await revert(um, [2])
+    assert plan.changed_after == [] and result.status == RevertStatus.COMPLETED
+    assert not b.exists() and a.read_text() == A_32
 
 
 @pytest.mark.asyncio
@@ -196,30 +185,7 @@ async def test_a_permission_restore_that_does_not_take_is_reported_as_failed(tmp
 
 
 @pytest.mark.asyncio
-async def test_permissions_the_person_changed_again_are_kept_unless_included(tmp_path, runner):
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    archive, _ledger = _archive(ws)
-    um = manager(tmp_path)
-    with scripted(model(bash("chmod 0700 archive", "c1"))):
-        await run(agent(ws, um), "lock the archive", "s1")
-    archive.chmod(0o750)  # The person opens it for the group afterwards.
-
-    plan, result = await revert(um, [1])
-    assert plan.changed_after == ["archive"]
-    assert result.operations[0].actions[0].outcome == EffectOutcome.KEPT and _mode(archive) == 0o750
-
-    um2 = manager(tmp_path / "again")
-    with scripted(model(bash("chmod 0700 archive", "c1"))):
-        archive.chmod(0o755)
-        await run(agent(ws, um2), "lock the archive", "s1")
-    archive.chmod(0o750)
-    _, result = await revert(um2, [1], include_changed=["archive"])
-    assert result.operations[0].actions[0].outcome == EffectOutcome.REVERTED and _mode(archive) == 0o755
-
-
-@pytest.mark.asyncio
-async def test_an_outside_path_unread_after_a_call_taken_along_is_left_as_it_is(tmp_path, runner):
+async def test_an_outside_path_unread_after_a_call_taken_along_goes_back_to_before_the_first(tmp_path, runner):
     ws, outside = tmp_path / "ws", tmp_path / "outside"
     ws.mkdir()
     outside.mkdir()
@@ -236,7 +202,6 @@ async def test_an_outside_path_unread_after_a_call_taken_along_is_left_as_it_is(
     plan, result = await revert(um, [1])
     later = next(op for op in plan.operations if op.op_id == 2)
     assert later.pulled_in and later.pulled_by == 1 and later.shared == [str(b)]
-    assert later.actions == [], "a path nobody could read back is not put back"
-    assert any("larger than 32 bytes" in reason for reason in later.blockers)
-    assert b.read_text() == B_33, "what the call left stays"
-    assert result.status == RevertStatus.PARTIAL
+    assert [(a.kind.value, a.target) for a in later.actions] == [("external", str(b))] and not later.blockers
+    assert plan.changed_after == [], "the second call's write is the agent's, not someone's later change"
+    assert not b.exists() and result.status == RevertStatus.COMPLETED

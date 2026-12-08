@@ -35,8 +35,8 @@ def test_a_reason_inside_a_reason_is_translated_and_values_stay_as_they_are():
 
 def test_the_reasons_given_by_planning_and_declarations_are_the_ones_translated():
     record = OperationRecord(session_id="s", op_id=1, round=1, tool_name="bash", status=OpStatus.SUCCEEDED,
-                             external_backups=[PathBackup(path="/out/b.txt", after_error="larger than 32 bytes")])
+                             external_backups=[PathBackup(path="/out/b.txt", error="larger than 32 bytes")])
     [reason] = planning.blockers(record)
-    assert reason_text(reason, cn=True) == "已创建 /out/b.txt，调用后状态采集失败（超过 32 字节），保留原状"
+    assert reason_text(reason, cn=True) == "未备份 /out/b.txt（超过 32 字节）"
     declared = DeclarationTable({}, frozenset()).for_call("cron", {"action": "remove"}, None)
     assert reason_text(declared.detail, cn=True) == "已删除的定时任务无法恢复"

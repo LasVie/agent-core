@@ -135,28 +135,6 @@ async def test_reverting_an_older_change_takes_the_later_ones_on_the_same_file_a
 
 
 @pytest.mark.asyncio
-async def test_a_file_the_person_changed_afterwards_is_kept_unless_included(tmp_path, runner):
-    ws = _workspace(tmp_path)
-    um = manager(tmp_path)
-    ag = agent(ws, um)
-    llm = model()
-    rounds_of(llm, [bash(GEN, "c1")], [bash("printf world > hello.txt", "c2")])
-    with scripted(llm):
-        await run(ag, "make the report", "s1")
-        (ws / "data/a.csv").write_text("B plus my edit")
-        plan, result = await revert(um, [1])
-        assert plan.changed_after == ["data/a.csv"]
-        assert (ws / "data/a.csv").read_text() == "B plus my edit" and not (ws / "report.md").exists()
-        [kept] = [a for a in result.operations[0].actions if a.target == "data/a.csv"]
-        assert kept.outcome.value == "kept"
-
-        await run(ag, "change hello", "s1")  # #3; #2 was the revert.
-    (ws / "hello.txt").write_text("world, edited")
-    _, result = await revert(um, [3], include_changed=["hello.txt"])
-    assert (ws / "hello.txt").read_text() == "hello", "included: overwritten with the content before the agent"
-
-
-@pytest.mark.asyncio
 async def test_a_second_session_in_the_same_workspace_runs_without_revert(tmp_path, runner):
     ws = _workspace(tmp_path)
     um = manager(tmp_path)
@@ -428,5 +406,5 @@ def test_an_approval_with_a_misspelled_field_is_refused():
         RevertApproval(plan_id="p1", include_changed_paths=["data/a.csv"])
     with pytest.raises(ValidationError, match="cancelled_command_ids"):
         RevertApproval(plan_id="p1", cancelled_command_ids=["7:1"])
-    approval = RevertApproval(plan_id="p1", include_changed=["data/a.csv"], cancelled_actions=["7:1"])
+    approval = RevertApproval(plan_id="p1", cancelled_actions=["7:1"])
     assert approval.cancelled_actions == ["7:1"], "the person's choice is kept, not dropped"

@@ -162,22 +162,6 @@ async def test_a_declared_outside_path_is_put_back(tmp_path, runner):
 
 
 @pytest.mark.asyncio
-async def test_an_outside_path_changed_afterwards_is_kept(tmp_path, runner):
-    ws, home = tmp_path / "ws", tmp_path / "home"
-    ws.mkdir()
-    home.mkdir()
-    rc = home / ".toolrc"
-    um = manager(tmp_path)
-    with scripted(model(bash(f"echo a > {rc}", "c1", external=[str(rc)]))):
-        await run(agent(ws, um), "write it", "s1")
-    rc.write_text("a\nmine\n")
-
-    plan, result = await revert(um, [1])
-    assert plan.changed_after == [str(rc)]
-    assert rc.read_text() == "a\nmine\n" and result.operations[0].actions[0].outcome == EffectOutcome.KEPT
-
-
-@pytest.mark.asyncio
 async def test_a_background_process_is_stopped(tmp_path, runner):
     ws = tmp_path / "ws"
     ws.mkdir()

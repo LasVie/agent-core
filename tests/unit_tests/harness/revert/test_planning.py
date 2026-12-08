@@ -26,6 +26,13 @@ def test_an_environment_is_the_same_object_as_its_packages():
     assert not related((ChangeKind.PACKAGE, ".venv::requests"), (ChangeKind.GLOBAL, "pip::requests"))
 
 
+def test_a_directory_is_the_same_object_as_an_environment_or_package_inside_it():
+    assert related((ChangeKind.PATH, "app"), (ChangeKind.ENVIRONMENT, "app/.venv"))
+    assert related((ChangeKind.PACKAGE, "app/.venv::requests"), (ChangeKind.PATH, "app"))
+    assert not related((ChangeKind.PATH, "app/main.py"), (ChangeKind.ENVIRONMENT, "app/.venv"))
+    assert not related((ChangeKind.PATH, "ap"), (ChangeKind.PACKAGE, "app/.venv::requests"))
+
+
 def test_closure_follows_shared_objects_through_later_operations_only():
     records = [
         _op(1, (ChangeKind.PATH, "a.txt")),

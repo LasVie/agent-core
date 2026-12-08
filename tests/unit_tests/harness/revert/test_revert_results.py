@@ -2,7 +2,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """What a revert reports when part of it stays, and how its note reaches the model.
 
-- A directory the call created is kept when someone else's file is in it; the result says so.
 - An operation taken along whose effect outside the workspace cannot be undone is only partly reverted.
 - A note leaves the queue only once it is saved in the session's context, and is given once.
 """
@@ -38,36 +37,6 @@ def _notes_in(request) -> list[str]:
 
 def _cn(note: str) -> bool:
     return note.startswith("[撤销]")
-
-
-@pytest.mark.asyncio
-async def test_a_created_directory_holding_someone_elses_file_is_kept_and_reported(tmp_path, runner):
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    um = manager(tmp_path)
-    ag = agent(ws, um)
-    llm = model()
-    rounds_of(llm, [bash("mkdir -p reports && printf 'id,qty\\n' > reports/report.csv", "c1")], [])
-    with scripted(llm):
-        await run(ag, "make the report", "s1")
-        (ws / "reports/personal.txt").write_text("用户自己的内容", encoding="utf-8")
-        plan, result = await revert(um, [1])
-        await run(ag, "what is left?", "s1")
-
-    assert sorted(a.target for a in plan.operations[0].actions) == ["reports", "reports/report.csv"]
-    assert not (ws / "reports/report.csv").exists()
-    assert (ws / "reports/personal.txt").read_text(encoding="utf-8") == "用户自己的内容"
-    outcomes = {a.target: a.outcome for a in result.operations[0].actions}
-    assert outcomes == {"reports/report.csv": EffectOutcome.REVERTED, "reports": EffectOutcome.NOT_EMPTY}
-    [done] = result.operations
-    assert done.reverted and done.partial and result.status == RevertStatus.PARTIAL, "not reported as all done"
-    cn = _cn(result.note)
-    assert ("已删除 reports/report.csv" if cn else "deleted reports/report.csv") in result.note
-    assert ("已保留 reports（目录非空" if cn else "kept reports (the directory is not empty") in result.note
-    assert ("删除 reports；" if cn else "deleted reports;") not in result.note, "the directory is not called deleted"
-    [note] = _notes_in(llm.call_history[-1])
-    assert note == result.note, "the model is told the same"
-    assert (await ops(um))["mkdir -p reports && printf 'id,qty\\n' > reports/report.csv"].reverted_partly
 
 
 @pytest.mark.asyncio
