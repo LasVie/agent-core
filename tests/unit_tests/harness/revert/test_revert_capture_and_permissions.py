@@ -15,6 +15,7 @@ import stat
 import pytest
 
 from openjiuwen.harness.revert import ActionKind, EffectOutcome, RevertEventKind, RevertStatus
+from openjiuwen.harness.revert.tool import render_plan
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.harness.revert.support import (  # noqa: F401
     agent,
@@ -72,6 +73,12 @@ async def test_an_outside_file_over_the_cap_after_the_call_is_still_put_back(tmp
     plan, result = await revert(um, [2])
     assert plan.changed_after == [] and result.status == RevertStatus.COMPLETED
     assert not b.exists() and a.read_text() == A_32
+    [action] = plan.operations[0].actions
+    assert action.unchecked == "larger than 32 bytes" and not action.overwrites, "said instead of named"
+    card = render_plan(plan, "cn")
+    assert f"调用后的状态没有记下，无法确认之后有没有人改动，撤销仍会恢复到调用前：{b}（超过 32 字节）" in card
+    assert f"the revert still puts them back to before the call: {b} (larger than 32 bytes)" in render_plan(plan)
+    assert f"调用后的状态没有记下，无法确认是否覆盖了之后的人为改动：{b}（超过 32 字节）" in result.note
 
 
 @pytest.mark.asyncio
@@ -204,4 +211,7 @@ async def test_an_outside_path_unread_after_a_call_taken_along_goes_back_to_befo
     assert later.pulled_in and later.pulled_by == 1 and later.shared == [str(b)]
     assert [(a.kind.value, a.target) for a in later.actions] == [("external", str(b))] and not later.blockers
     assert plan.changed_after == [], "the second call's write is the agent's, not someone's later change"
+    assert later.actions[0].unchecked == "larger than 32 bytes"
+    first = next(op for op in plan.operations if op.op_id == 1)
+    assert not any(a.unchecked for a in first.actions), "the newest call on a path decides what it should hold"
     assert not b.exists() and result.status == RevertStatus.COMPLETED
