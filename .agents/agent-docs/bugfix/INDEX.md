@@ -240,6 +240,7 @@ generated: true
 | [B_20261208_1018_unified-cron-add-not-revertible](harness/B_20261208_1018_unified-cron-add-not-revertible.md) | B | 相同的定时任务，可否撤销取决于模型用了哪个工具入口 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261208_1019_reverse-command-loses-directory](harness/B_20261208_1019_reverse-command-loses-directory.md) | B | 模型给的反向命令丢失原工作目录，可能清错项目 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261208_1020_global-list-failure-and-second-manager](harness/B_20261208_1020_global-list-failure-and-second-manager.md) | B | 全局包清单读取失败时安装记录消失；一条命令用两个包管理器时只覆盖第一个 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_1611_reverse-command-skips-wrapped-permission-rules](harness/B_20261208_1611_reverse-command-skips-wrapped-permission-rules.md) | B | 权限 rail 被宿主包装时，撤销命令不经 deny 规则复查 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 
 <a id="module-harness-moa"></a>
 

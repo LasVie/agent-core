@@ -72,6 +72,8 @@ files:
 9. **撤销是终态**：每次执行产生一条 `tool_name="revert"`、`revert_of=[…]` 的操作记录，执行前后同样扫描工作区和依赖环境（清单列出它改回的路径，基线随之更新），
    不列全局包、不备份外部路径。它本身不能撤销（`planning.blockers` 只返回 `FINAL_REVERT`），也不会被连带（见 5）。
 10. **一个目录一个会话**：工作区锁被其他会话持有时，本会话该轮不记录任何操作、照常运行，并发一次 `RevertEventKind.UNAVAILABLE`。
+    锁以 `storage_dir` 下的锁文件为键：同一进程内所有管理器共用一把（宿主可以给每个会话各建一个管理器），跨进程靠文件锁；
+    没有文件锁的平台（Windows）只在进程内生效。
 11. **存储在工作区外**：`storage_dir` 位于工作区内时绑定失败（`check_workspace`）。
 12. **模型的撤销必经人确认**：`revert_operations` 每次调用都由 `RevertConfirmRail` 先 `plan_revert(initiator=MODEL)`，以撤销单发起确认中断
     （`InterruptRequest.metadata["revert_plan"]`；`ui_options` 只给 `allow_once`、`reject` 两项，宿主不提供"记住"），不适用自动确认；人批准后 rail 把撤销单号写进调用参数，工具才 `apply_revert`；人拒绝时作废撤销单、不执行工具。
@@ -131,8 +133,9 @@ files:
 
 | 方法 | 语义 |
 |---|---|
-| `RevertManager(*, kv_store=None, storage_dir=None, workspace_root=None, dependency_dirs=..., build_output_dirs=..., file_size_cap=1<<30, use_clones=True, declarations=None, outward_commands=..., on_event=None, model_tool=True, display_language=None)` | 缺省 kv 为 `storage_dir/revert.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/revert`。`workspace_root` 指定扫描目录，缺省为 agent 工作区。`display_language` 见「模型工具」 |
+| `RevertManager(*, kv_store=None, storage_dir=None, workspace_root=None, dependency_dirs=..., build_output_dirs=..., file_size_cap=1<<30, use_clones=True, declarations=None, outward_commands=..., on_event=None, model_tool=True, display_language=None, command_check=None)` | 缺省 kv 为 `storage_dir/revert.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/revert`。`workspace_root` 指定扫描目录，缺省为 agent 工作区。`display_language` 见「模型工具」，`command_check` 见「撤销动作的顺序与执行」 |
 | `rails() -> list` | 要注册到 DeepAgent 的全部 rail：`RevertRail`，`model_tool` 为真时再加 `RevertConfirmRail` |
+| `async attach(deep_agent)` | 宿主每轮开始前调用，代替自己注册 `rails()`：已在 agent 上的不重复注册，被热重载丢掉的重新注册；宿主重建了 agent 时先从旧 agent 卸下再挂到新 agent，同一个管理器继续记录该会话 |
 | `rail() -> RevertRail` | 只取记录 rail |
 | `async list_rounds(session_id, *, limit=None) -> list[RoundView]` | 新轮在前；每轮只含 `planning.listed` 为真的操作：改过东西、作用于工作区外，或还没有结果（见不变量 13） |
 | `async plan_revert(session_id, op_ids, *, initiator=HUMAN, reason="") -> RevertPlan` | 见不变量 4–7；所选操作不存在、已撤销或有 blockers 时抛 `BaseError` |
@@ -179,7 +182,7 @@ files:
 ### 撤销动作的顺序与执行
 
 单个操作内依次执行：`STOP`（按 pid 停止所在进程组，pid 与自身同组时只停该进程，并核对启动时间）→ `COMMAND`（声明的撤销命令或撤销工具、
-由全局包列表生成的命令；模型给的 shell 撤销命令在原调用目录执行（不变量 20），生成的命令在工作区根目录执行；撤销工具的结果按回执判断（不变量 18）；shell 命令先过 `check_injection`，再用已挂载 `PermissionInterruptRail` 的 `engine` 按全局策略复查，`DENY` 则不执行）→
+由全局包列表生成的命令；模型给的 shell 撤销命令在原调用目录执行（不变量 20），生成的命令在工作区根目录执行；撤销工具的结果按回执判断（不变量 18）；shell 命令先过 `check_injection`，再用已挂载 `PermissionInterruptRail` 的 `engine` 按全局策略复查，`DENY` 则不执行；宿主传了 `command_check(deep_agent, command)` 时再由它检查，返回原因则不执行，它抛异常也不执行。例：WorkSwarm 自动权限模式把权限 rail 包在自己的 rail 里，内置复查找不到，由 `command_check` 按被包住的 rail 的 deny 规则检查）→
 `WRITE`/`DELETE`（写回改前内容或删除，目录只在为空时删除，不为空时保留并记 `NOT_EMPTY`，见不变量 15）→ `MODE`（恢复目录自身的权限，见不变量 17）→
 `REMOVE_ENV`/`RESTORE_ENV`（见不变量 14）→ `EXTERNAL`（写回外部路径备份；调用后读不回的路径没有这个动作，见不变量 16）。
 `RESTORE_ENV` 的 `detail` 写明逐包变化，例如 `foo 1.1 → 1.0`、`uninstall bar 2.0`；整体恢复的环境写 `the whole environment, as before the call: …`。

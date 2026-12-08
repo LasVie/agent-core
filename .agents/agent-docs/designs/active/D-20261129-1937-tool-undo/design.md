@@ -240,6 +240,7 @@ flowchart LR
 #### D-12 一个目录同时只有一个会话开撤销（默认项）
 
 - 选择与依据：扫描不知道改动来自哪个会话；两个会话共用目录时，另一个会话的改动会算到本次调用上。沿用第一版的工作区锁。
+  同一进程内的多个管理器共用这把锁（2026-12-08 修订，见 §10）：宿主可以给每个会话各建一个管理器。
 - 确认依据：讨论中以默认项提出，需求方未反对；放宽见 P-01。
 
 #### D-13 先在 core 单测与 CLI 上完成，再接 swarm
@@ -247,6 +248,13 @@ flowchart LR
 - 选择与依据：新 core 比 swarm 钉的 core 新约 200 个提交，直接接 swarm 要先处理接口差异。先用单测、真实包管理器测试和 CLI `/revert` 验证，
   稳定后把 swarm 换到上游最新 develop 再接网页。
 - 实现体现：§6.1 I-08。
+
+#### D-14 撤销留在 core，宿主只做接线（2026-12-08）
+
+- 选择与依据：记录与撤销引擎只依赖 core 的存储、错误码和日志；效果表只认 core 自带的工具（BashTool、cron 工具及其删除回执、`tool_call`）；
+  rail、模型工具和确认卡与 core 的其他 rail 同级，只对 DeepAgent 生效。放到宿主里，宿主反而要依赖 core 内部，core 的 CLI 也用不上。
+  宿主负责开关、存储位置、界面语言、撤销命令的补充检查和界面；每轮开始前调 `attach`，热重载和重建 agent 由 core 处理。
+- 确认依据：2026-12-08 会话，需求方同意按此调整。
 
 ### 4.3 替代方案与排除理由
 
@@ -306,7 +314,8 @@ flowchart LR
 - 构造：`RevertManager(*, kv_store: BaseKVStore | None = None, storage_dir: str | Path | None = None, workspace_root: str | Path | None = None,
   dependency_dirs=..., build_output_dirs=..., file_size_cap: int | None = 1 << 30, use_clones: bool = True,
   declarations: dict[str, EffectDeclaration] | None = None, outward_commands=..., on_event: Callable[[RevertEvent], Any] | None = None,
-  model_tool: bool = True)`。
+  model_tool: bool = True, display_language: Callable[[], str] | None = None,
+  command_check: Callable[[DeepAgent, str], str | None] | None = None)`。
   缺省 kv 为 `storage_dir/revert.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/revert`，必须在工作区之外。
   `workspace_root` 用于宿主改的目录不是 agent 工作区的情况（CLI 改当前目录、swarm 改项目目录），沿用第一版语义。
 
@@ -314,6 +323,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | `rails() -> list` | 注册到 DeepAgent 的全部 rail | `RevertRail`；`model_tool` 为真时再加 `RevertConfirmRail` | 无 |
 | `rail() -> RevertRail` | 只取记录 rail | 同一实例 | 无 |
+| `async attach(deep_agent: DeepAgent) -> None` | 宿主每轮开始前调用，代替自己注册 `rails()` | 已挂上的不重复；热重载丢掉的重挂；宿主重建 agent 时从旧 agent 卸下、挂到新 agent | 注册或卸载 rail；同一个管理器继续记录该会话 |
 | `async list_rounds(session_id: str, *, limit: int \| None = None) -> list[RoundView]` | 任何时候 | 新轮在前；每轮含操作视图（可撤 / 灰显原因 / 已撤销 / 撤销项） | 无 |
 | `async plan_revert(session_id: str, op_ids: list[int], *, initiator: Initiator = Initiator.HUMAN, reason: str = "") -> RevertPlan` | 人发起时会话须空闲；模型发起由工具在本轮内调用 | 返回含连带项、每对象动作、冲突的撤销单并保存 | 空闲检查失败、操作不存在或已撤销时抛 `BaseError` |
 | `async apply_revert(approval: RevertApproval, *, round_number: int \| None = None) -> RevertResult` | 撤销单已由人确认 | `approval` 给出计划号与人对之后被改过的路径、单个动作的取舍（见 §5.3） | 先用同样的选择重算撤销单，签名不同则拒绝且不做改动；执行动作；写入撤销操作记录；人发起时登记待写入的说明 |
@@ -586,10 +596,11 @@ bash 与代码执行按每次调用的 `side_effect` 声明判断能否撤；对
 | 2026-12-08 | 需求方（缺陷报告） | 撤销结果把留下的部分算作完成；撤销说明在送达前出队 | 目录因非空保留、被连带操作的外部效果撤不回时，该操作记部分撤销、撤销单部分完成；确认单标出连带原因与撤不回的效果。说明的写入点从 `BEFORE_INVOKE` 改到 ReAct 加载上下文之后，写进并保存后才出队，按 id 去重 | D-10、§5.2.1、§5.7.2、§5.8、数据表；`B_20261208_0220_revert-result-counts-kept-parts-done`、`B_20261208_0221_revert-note-lost-before-delivery` |
 | 2026-12-08 | 需求方（缺陷报告） | 工作区外文件调用后读不回时操作从清单消失；只改目录权限时撤销什么都不做却报告成功 | 调用后读不回的外部路径照常记录、灰显并写原因，不写回；只改了权限的目录新增恢复权限的动作，读回一致才算撤掉 | D-04、§5.8；`B_20261208_0910_outside-file-unread-after-call-unlisted`、`B_20261208_0911_directory-permission-revert-does-nothing` |
 | 2026-12-08 | 需求方（缺陷报告） | 定时任务删除未成功或未确认仍报全部完成；cron 统一入口创建的任务不可撤；模型给的撤销命令丢了原目录；全局包列表读不了时操作消失、一条命令两个管理器只撤第一个 | 撤销工具按回执判断，区分失败、已提交待确认、已确认；统一 cron 工具按 action 声明；撤销命令在原调用目录执行，目录不明或已删除时不执行；每个管理器分别列表与生成命令，读不了的写明管理器和阶段、不猜命令，其余管理器照常撤 | D-04、§5.8；`B_20261208_1017_cron-delete-unconfirmed-reported-done`、`B_20261208_1018_unified-cron-add-not-revertible`、`B_20261208_1019_reverse-command-loses-directory`、`B_20261208_1020_global-list-failure-and-second-manager` |
+| 2026-12-08 | 需求方（会话讨论） | 撤销放在 core 还是 swarm；自动权限模式下撤销命令不经 deny 规则复查 | 撤销留在 core（D-14）；新增 `attach`，热重载与重建 agent 由 core 处理；同一进程内的管理器共用工作区锁（D-12）；新增 `command_check`，宿主可补充撤销命令的检查，WorkSwarm 用它检查自动权限模式包住的 deny 规则 | D-12、D-14、§5.2.1；`B_20261208_1611_reverse-command-skips-wrapped-permission-rules` |
 
 ## 11. 参考与交接
 
 - 第一版设计：`D-20261113-1506-recoverable-harness`，位于 LasVie/agent-core 分支 `feature/recoverable-harness` 的
   `.agents/agent-docs/designs/active/D-20261113-1506-recoverable-harness/design.md`；可复用模块的契约见同分支 `specs/harness/S_20_recoverable-harness.md`。
-- 开发交接：范围见 §2.3；决策 D-01–D-13；待决 P-01–P-03（均不阻塞 I-01–I-05）；验收 V-01–V-16。
+- 开发交接：范围见 §2.3；决策 D-01–D-14；待决 P-01–P-03（均不阻塞 I-01–I-05）；验收 V-01–V-16。
 - 关联实施归档：尚无。
