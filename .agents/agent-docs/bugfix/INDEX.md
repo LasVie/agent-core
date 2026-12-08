@@ -236,6 +236,10 @@ generated: true
 | [B_20261208_0221_revert-note-lost-before-delivery](harness/B_20261208_0221_revert-note-lost-before-delivery.md) | B | 撤销说明在送达模型前出队，下一轮出错时丢失 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261208_0910_outside-file-unread-after-call-unlisted](harness/B_20261208_0910_outside-file-unread-after-call-unlisted.md) | B | 工作区外新建的文件调用后读不回，操作从撤销清单消失 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261208_0911_directory-permission-revert-does-nothing](harness/B_20261208_0911_directory-permission-revert-does-nothing.md) | B | 只改了已有目录的权限，撤销报告成功但权限没有恢复 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_1017_cron-delete-unconfirmed-reported-done](harness/B_20261208_1017_cron-delete-unconfirmed-reported-done.md) | B | 定时任务删除未成功或未确认，撤销仍报告全部完成 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_1018_unified-cron-add-not-revertible](harness/B_20261208_1018_unified-cron-add-not-revertible.md) | B | 相同的定时任务，可否撤销取决于模型用了哪个工具入口 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_1019_reverse-command-loses-directory](harness/B_20261208_1019_reverse-command-loses-directory.md) | B | 模型给的反向命令丢失原工作目录，可能清错项目 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_1020_global-list-failure-and-second-manager](harness/B_20261208_1020_global-list-failure-and-second-manager.md) | B | 全局包清单读取失败时安装记录消失；一条命令用两个包管理器时只覆盖第一个 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 
 <a id="module-harness-moa"></a>
 

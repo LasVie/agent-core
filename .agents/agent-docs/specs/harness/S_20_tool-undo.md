@@ -48,7 +48,8 @@ files:
    写入点不在外层 `BEFORE_INVOKE`：宿主可能在 `BEFORE_INVOKE` 之后、ReAct 加载上下文之前写回更早的上下文状态（WorkSwarm 上一轮的检查点提交晚到时就是这样），先写的说明会被冲掉。
    任一步失败都以 `AbortError` 中止本轮，说明留在队列里，下一轮重试；按 id 去重，已在上下文里的说明不再追加。
    本模块从不改写或删除已有消息。
-2. **只记录可能有改动的调用**：`effects.UNTRACKED_TOOLS`（读、搜索、计划、记忆写入）不扫描也不进清单；其余调用在
+2. **只记录可能有改动的调用**：`effects.UNTRACKED_TOOLS`（读、搜索、计划、记忆写入）和声明为 `CallDeclaration.tracked=False`
+   的只读调用（统一 `cron` 工具的 `status`、`list`、`runs`，见不变量 19）不扫描也不进清单；其余调用在
    `BEFORE_TOOL_CALL` 与 `AFTER_TOOL_CALL`/`ON_TOOL_EXCEPTION` 各扫描一次工作区，两次清单之差即该调用的路径改动。
    `prepare_agent` 把这些工具卡片设为 `parallel_safe=False`，使同一步内可能写入的调用逐个执行，改动归属准确。
 3. **记录先于执行**：意图记录写不进存储时，该调用被跳过（`_skip_tool_calls`），返回错误结果给模型。
@@ -57,12 +58,14 @@ files:
 5. **同一对象从新到旧连带**：两个对象相同指 kind 与 key 相同；`PATH`/`EXTERNAL` 还包括互为上下级的路径；
    `ENVIRONMENT` 与其中的 `PACKAGE`（键 `<env>::<name>`）相同。选中操作之后、未撤销、本身不是撤销、改过相同对象的操作递归加入，按 `op_id` 降序执行。
 6. **灰显的操作不能被直接选中**：有 `planning.blockers` 的操作直接选中时被拒绝；被连带进来时执行其可撤部分，其余列在 `PlannedOperation.blockers`。
+   例外（`planning.refusals`）：blockers 全部来自全局包列表（`generated_cannot`：某个管理器的列表读不了，或变化无法反向，如 brew 换了版本），
+   而操作还有能撤的部分时，它照常可选（`revertible=true`，`reason` 写留下的部分）；撤销单把这些原因列在 `blockers`，执行后记部分撤销（不变量 15）。
    被连带的操作在撤销单上写明原因：`pulled_by` 是撤销单里比它早、和它改过相同对象的第一项，`shared` 是两者都改过的对象；
    `irreversible` 标出它在工作区外有撤不回的效果（`IRREVERSIBLE`，或 `REVERSIBLE` 却没有撤销命令）。
 7. **之后被改过的路径默认保留**：撤销单中每个路径取撤销单里最新相关操作的改后状态，与当前状态（工作区按扫描，外部路径按 `changed_since`）比较，
    不同则进 `changed_after`；执行时这些路径记 `KEPT`，除非在 `RevertApproval.include_changed` 中。
 8. **失败不扩散**：某操作有动作 `FAILED` 时，撤销单中更早的、与它共享对象的操作全部记 `SKIPPED`；其余操作照常执行；撤销单结果为 `PARTIAL`。
-   一个操作只有在没有 `FAILED`、也没有 `CANCELLED` 的动作时才算撤销（填 `reverted_by`）。
+   一个操作只有在没有 `FAILED`、`CANCELLED`、`PENDING` 的动作时才算撤销（填 `reverted_by`）；有 `PENDING` 的操作仍可再撤（不变量 18）。
 9. **撤销是终态**：每次执行产生一条 `tool_name="revert"`、`revert_of=[…]` 的操作记录，执行前后同样扫描工作区和依赖环境（清单列出它改回的路径，基线随之更新），
    不列全局包、不备份外部路径。它本身不能撤销（`planning.blockers` 只返回 `FINAL_REVERT`），也不会被连带（见 5）。
 10. **一个目录一个会话**：工作区锁被其他会话持有时，本会话该轮不记录任何操作、照常运行，并发一次 `RevertEventKind.UNAVAILABLE`。
@@ -91,6 +94,33 @@ files:
 17. **只改了权限的目录恢复它自己的权限**：改前改后都是目录、只有权限位不同时，撤销单有一个 `MODE` 动作，`detail` 为"现在 → 恢复后"
     （如 `0700 → 0755`）。执行只对该目录 `chmod`，不动里面的东西；读回权限与改前一致才记 `REVERTED`，否则记 `FAILED` 并写原因
     （如 `chmod failed: Operation not permitted`）。之后被人改过权限的目录按不变量 7 处理。
+18. **撤销工具的结果按回执判断**：撤销工具返回裸 `False` 或失败结果时动作记 `FAILED`。声明带 `revert_check`
+    （`RevertCheck(field, done, pending)`）时，只有回执字段值在 `done` 中才记 `REVERTED`，`message` 写 `<字段> = <值>: <回执说明>`；
+    值在 `pending` 中或回执没有该字段时记 `PENDING`（已提交、尚未确认，效果可能还在）；其他值记 `FAILED`。没有 `revert_check` 的撤销工具不抛异常、不报失败即为完成。
+    cron 删除的回执是 `tools/cron.delete_receipt` 的 `{"job_id", "status", "deleted", "message"}`，`status` 为 `deleted`（后端确认删除）、
+    `pending`（请求已提交、没有确认，例如只确认收到报文的传输）或 `not_deleted`；后端 `delete_job` 返回布尔值时 `True` 为 `deleted`、`False` 为 `not_deleted`。
+    `cron_create_job` 与统一工具的 `add` 都用 `CRON_DELETED = RevertCheck(field="status", done=["deleted"], pending=["pending"])`。
+    有 `PENDING` 动作的撤销单是 `PARTIAL`；给模型的说明写"已提交、尚未确认：…；它的效果可能还在"，整体结果写"部分完成（有撤销已提交、尚未确认）"。
+19. **统一 cron 工具按 action 声明**（`effects._CRON_ACTIONS`，宿主为 `cron` 登记的声明优先）：
+
+    | action | 声明 |
+    |---|---|
+    | `status`、`list`、`runs` | 只读，不记录（不变量 2） |
+    | `add` | 可撤：调用 `cron(action="remove", jobId=<结果的 id>)`，回执检查同 `cron_create_job` |
+    | `update` | 不可撤：之前的设置没有记录 |
+    | `remove` | 不可撤：删除的任务无法恢复 |
+    | `run` | 不可撤：已启动的运行无法收回 |
+    | `wake` | 不可撤：已发进会话的消息无法收回 |
+    | 其他 | 不可撤，原因写出该 action |
+20. **模型给的撤销命令在原调用的目录执行**：bash/code 调用记录时把它的执行目录存进 `OperationRecord.cwd`，按 shell 的解析方式：
+    绝对 `workdir`；相对 `workdir` 相对 agent 当前目录（`get_cwd()`）；没有 `workdir` 时就是 agent 当前目录。`workdir` 按给出的样子不是目录时
+    记 `None`：bash 工具的 `invoke` 会拒绝它（相对路径按进程目录检查），流式执行却按 agent 当前目录解析，这次调用可能在别处运行，也可能根本没有运行。
+    撤销时模型给的 shell 撤销命令带 `workdir=<cwd>` 执行；`cwd` 为 `None`（包括本字段出现之前的记录）或该目录已不存在时不执行，动作记 `FAILED` 并写原因。
+    撤销单上该动作的 `detail` 为 `given by the model; runs in <目录>`，目录未知时为 `given by the model; the directory it ran in was not recorded`。
+21. **全局包按管理器分别记录**：一条 shell 命令里出现的每个全局包管理器（`dependencies.global_managers`，按出现顺序去重）都在调用前后各列一次，
+    分别生成反向命令（`detail` 为 `built from the package lists`，在工作区根目录执行）。任一侧列表读不了时，该管理器不生成命令，
+    `generated_cannot` 记 `the <管理器> global package list could not be read <before|after> the call, …`，操作照常列出（不变量 6 的例外适用）。
+    以路径给出的 pip/python 只有绝对路径且不在虚拟环境（上两级没有 `pyvenv.cfg`）时才算全局，并用同一路径列表和撤销；设置了 `VIRTUAL_ENV` 时不算全局。
 
 ## 接口契约
 
@@ -124,7 +154,7 @@ files:
 
 | 工具 | 参数 | 结果 |
 |---|---|---|
-| `list_revertible_operations` | `rounds`（可选，缺省 5） | 最近几轮的操作：`#n 工具: 摘要 — revertible: … / cannot be reverted: … / reverted by #m` |
+| `list_revertible_operations` | `rounds`（可选，缺省 5） | 最近几轮的操作：`#n 工具: 摘要 — revertible: …[ — stays after the revert: <原因>] / cannot be reverted: … / reverted by #m` |
 | `revert_operations` | `op_ids`（必填）、`reason`（必填） | 经确认后执行，返回撤销说明；未经确认的调用返回错误 |
 
 两个工具的卡片显式声明 `exposure=ToolExposure.DIRECT`：开启渐进式工具加载（`progressive_tool_enabled`）时也直接给模型，不藏在 `tool_search` 后面。
@@ -134,7 +164,7 @@ files:
 ### 撤销动作的顺序与执行
 
 单个操作内依次执行：`STOP`（按 pid 停止所在进程组，pid 与自身同组时只停该进程，并核对启动时间）→ `COMMAND`（声明的撤销命令或撤销工具、
-由全局包列表生成的命令；shell 命令先过 `check_injection`，再用已挂载 `PermissionInterruptRail` 的 `engine` 按全局策略复查，`DENY` 则不执行）→
+由全局包列表生成的命令；模型给的 shell 撤销命令在原调用目录执行（不变量 20），生成的命令在工作区根目录执行；撤销工具的结果按回执判断（不变量 18）；shell 命令先过 `check_injection`，再用已挂载 `PermissionInterruptRail` 的 `engine` 按全局策略复查，`DENY` 则不执行）→
 `WRITE`/`DELETE`（写回改前内容或删除，目录只在为空时删除，不为空时保留并记 `NOT_EMPTY`，见不变量 15）→ `MODE`（恢复目录自身的权限，见不变量 17）→
 `REMOVE_ENV`/`RESTORE_ENV`（见不变量 14）→ `EXTERNAL`（写回外部路径备份；调用后读不回的路径没有这个动作，见不变量 16）。
 `RESTORE_ENV` 的 `detail` 写明逐包变化，例如 `foo 1.1 → 1.0`、`uninstall bar 2.0`；整体恢复的环境写 `the whole environment, as before the call: …`。
@@ -144,8 +174,9 @@ files:
 
 | 数据 | 键 / 位置 | 说明 |
 |---|---|---|
-| `OperationRecord` | `revert:<会话>:op:<12 位号>`，序号 `revert:<会话>:op_seq` | `changes`、`revert_tool`/`revert_args`、`generated_revert`/`generated_cannot`、`packages_before`、`external_backups`、`pid`/`pid_started`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为已中断、结果未知（不变量 13） |
+| `OperationRecord` | `revert:<会话>:op:<12 位号>`，序号 `revert:<会话>:op_seq` | `changes`、`revert_tool`/`revert_args`/`revert_check`（不变量 18）、`cwd`（不变量 20）、`generated_revert`/`generated_cannot`、`packages_before`、`external_backups`、`pid`/`pid_started`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为已中断、结果未知（不变量 13） |
 | `Change` | 内嵌 | `PATH`（值为清单条目列表）、`PACKAGE`、`ENVIRONMENT`（`"present"`/`None`）、`GLOBAL`（`<manager>::<name>`）、`EXTERNAL`、`PROCESS` |
+| 声明（`effects.py`） | `DeclarationTable.for_call` 计算，不存储 | `CallDeclaration(declaration, reason, tracked)`；`EffectDeclaration` 含 `category`、`revert_tool`/`revert_args`/`revert_constants`、`revert_check` |
 | `PathBackup` | 内嵌于 `OperationRecord.external_backups` | `path`；`before`（调用前的条目，`None` 为不存在）与 `error`（调用前没备份的原因）；`after`/`after_taken`（调用后的条目）与 `after_error`（调用后没读回的原因，不变量 16） |
 | `RoundRecord` | `revert:<会话>:round:<6 位号>`，`revert:<会话>:round_seq` | 轮号、用户输入前 200 字、起止时间 |
 | `RoundView` / `OperationView` | `list_rounds` 计算，不存储 | 每个操作：`status`、`revertible`、`reason`、`interrupted`、`reverted_by`、`reverted_partly`、`revert_of`、`files`、`revert`；宿主按 `interrupted` 区分已中断与仍在运行 |
