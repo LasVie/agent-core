@@ -99,6 +99,7 @@ from openjiuwen.harness.revert.models import (
     RevertStatus,
 )
 from openjiuwen.harness.revert.objects import ObjectStore
+from openjiuwen.harness.revert.presentation import FROM_LISTS, MODEL_GIVEN, action_text
 from openjiuwen.harness.revert.processes import process_start_time, stop_process_group
 from openjiuwen.harness.revert.rail import RevertRail
 from openjiuwen.harness.revert.store import RevertStore
@@ -126,8 +127,6 @@ _DB_FILENAME = "revert.db"
 _RECORD_KEY = "_revert_record"
 _UNRECORDED = "this call was not run because revert could not record it; check the revert storage"
 _SUMMARY_LIMIT = 300
-_MODEL_GIVEN = "given by the model"
-_FROM_LISTS = "built from the package lists"
 
 EventListener = Callable[[RevertEvent], Any]
 
@@ -457,12 +456,12 @@ class RevertManager:
             by_shell = record.revert_tool == SHELL_TOOL
             if by_shell:
                 where = f"runs in {record.cwd}" if record.cwd else "the directory it ran in was not recorded"
-                detail = f"{_MODEL_GIVEN}; {where}"
+                detail = f"{MODEL_GIVEN}; {where}"
             else:
                 detail = json.dumps(record.revert_args, default=str)
             add(ActionKind.COMMAND, str(command) if by_shell and command else record.revert_tool, detail)
         for command in record.generated_revert:
-            add(ActionKind.COMMAND, command, _FROM_LISTS)
+            add(ActionKind.COMMAND, command, FROM_LISTS)
         for change in planning.path_changes(record):
             if change.before is None:
                 add(ActionKind.DELETE, change.key)
@@ -647,7 +646,7 @@ class RevertManager:
         when that directory is unknown or gone. A command built from the package lists runs
         in the workspace.
         """
-        generated = action.detail == _FROM_LISTS
+        generated = action.detail == FROM_LISTS
         check = None if generated else record.revert_check
         if record.revert_tool and not generated:
             tool_name, args = record.revert_tool, dict(record.revert_args or {})
@@ -732,14 +731,14 @@ class RevertManager:
                 objs = ", ".join(planned.shared)
                 status += (f"（连带：它在 #{planned.pulled_by} 之后也改了 {objs}）" if cn
                            else f" (taken along: it changed {objs} after #{planned.pulled_by})")
-            items = [_action_text(a, cn) for a in planned.actions if a.outcome == EffectOutcome.REVERTED]
+            items = [action_text(a, cn) for a in planned.actions if a.outcome == EffectOutcome.REVERTED]
             items += [_kept_text(a, cn) for a in planned.actions if a.outcome in _LEFT]
-            items += [(f"已提交、尚未确认：{_action_text(a, cn, done=False)}（{a.message}）；它的效果可能还在" if cn
-                       else f"submitted, not confirmed: {_action_text(a, cn, done=False)} ({a.message}); "
+            items += [(f"已提交、尚未确认：{action_text(a, cn, done=False)}（{a.message}）；它的效果可能还在" if cn
+                       else f"submitted, not confirmed: {action_text(a, cn, done=False)} ({a.message}); "
                             "its effect may still be there")
                       for a in planned.actions if a.outcome == EffectOutcome.PENDING]
-            items += [(f"没有完成：{_action_text(a, cn, done=False)}（{a.message or a.outcome.value}）" if cn
-                       else f"not done: {_action_text(a, cn, done=False)} ({a.message or a.outcome.value})")
+            items += [(f"没有完成：{action_text(a, cn, done=False)}（{a.message or a.outcome.value}）" if cn
+                       else f"not done: {action_text(a, cn, done=False)} ({a.message or a.outcome.value})")
                       for a in planned.actions
                       if a.outcome not in (EffectOutcome.REVERTED, EffectOutcome.PENDING, None, *_LEFT)]
             if planned.blockers:
@@ -832,6 +831,10 @@ class RevertManager:
         inputs = ctx.inputs
         call_id = str(getattr(getattr(inputs, "tool_call", None), "id", "") or "")
         tool_name = str(getattr(inputs, "tool_name", "") or "")
+        if tool_name == "tool_call" and self._is_discovery_dispatch():
+            # The target re-enters the tool rails with its own call id. Keep the
+            # wrapper's normal scheduling, but take snapshots only around the target.
+            return
         skips = ctx.extra.get("_skip_tool_calls")
         if ctx.extra.get("_skip_tool") or (isinstance(skips, dict) and skips.get(call_id)):
             return  # An earlier rail already decided this call does not run.
@@ -1000,6 +1003,13 @@ class RevertManager:
         return back_up_paths(declared, cwd, self._workspace.root, self._storage_dir, self._outside_objects,
                              self._file_size_cap)
 
+    def _is_discovery_dispatch(self) -> bool:
+        from openjiuwen.core.runner import Runner
+        from openjiuwen.harness.tools.tool_discovery.tool_call import ToolCallTool
+
+        card = self._rail.deep_agent.ability_manager.get(ToolCallTool.TOOL_NAME)
+        return card is not None and isinstance(Runner.resource_mgr.get_tool(tool_id=card.id), ToolCallTool)
+
     def _mcp_card(self, tool_name: str) -> McpToolCard | None:
         """The card an MCP server listed for a model-facing tool name; else ``None``."""
         from openjiuwen.core.runner import Runner
@@ -1157,34 +1167,6 @@ def _note_ids(message: Any) -> list[str]:
 
 _LEFT = (EffectOutcome.KEPT, EffectOutcome.NOT_EMPTY)
 """Outcomes that leave the path as it is: the operation is then only partly reverted."""
-
-
-def _action_text(action: RevertAction, cn: bool, *, done: bool = True) -> str:
-    """One action as the model is told it: what was done, or with ``done=False`` what was to be done."""
-    verbs = {
-        ActionKind.STOP: ("已停止进程", "停止进程", "stopped process", "stop process"),
-        ActionKind.COMMAND: ("已执行", "执行", "ran", "run"),
-        ActionKind.REMOVE_ENV: ("已删除环境", "删除环境", "deleted environment", "delete environment"),
-        ActionKind.RESTORE_ENV: ("已恢复依赖", "恢复依赖", "restored packages of", "restore packages of"),
-        ActionKind.WRITE: ("已写回", "写回", "wrote back", "write back"),
-        ActionKind.DELETE: ("已删除", "删除", "deleted", "delete"),
-        ActionKind.EXTERNAL: ("已写回", "写回", "put back", "put back"),
-    }
-    if action.kind == ActionKind.MODE:  # e.g. 已恢复 work/archive/ 权限：0700 → 0755
-        if cn:
-            return f"{'已恢复' if done else '恢复'} {action.target}/ 权限：{action.detail}"
-        return f"{'restored' if done else 'restore'} the permissions of {action.target}/: {action.detail}"
-    verb = verbs[action.kind][(0 if done else 1) if cn else (2 if done else 3)]
-    text = f"{verb} {action.target}"
-    if action.kind == ActionKind.COMMAND and action.detail and not action.detail.startswith((_MODEL_GIVEN, _FROM_LISTS)):
-        text += f" {action.detail}"  # A revert tool's arguments, e.g. cron_delete_job {"job_id": "…"}.
-    if action.kind == ActionKind.RESTORE_ENV and action.detail:  # Which packages went back, e.g. foo 1.1 → 1.0.
-        return f"{text}（{action.detail}）" if cn else f"{text} ({action.detail})"
-    if action.kind == ActionKind.WRITE and done:
-        return f"{text}（回到 #{action.op_id} 之前的内容）" if cn else f"{text} (as before #{action.op_id})"
-    if action.kind == ActionKind.COMMAND and done and action.message:  # What confirmed it, e.g. status = deleted.
-        return f"{text}（{action.message}）" if cn else f"{text} ({action.message})"
-    return text
 
 
 def _kept_text(action: RevertAction, cn: bool) -> str:

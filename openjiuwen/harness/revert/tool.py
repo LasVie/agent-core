@@ -23,6 +23,7 @@ from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmInterruptRail
 from openjiuwen.harness.rails.interrupt.interrupt_base import InterruptDecision
 from openjiuwen.harness.revert.effects import parse_args
 from openjiuwen.harness.revert.models import Initiator, RoundView, RevertApproval, RevertPlan
+from openjiuwen.harness.revert.presentation import blocker_text, plan_action
 
 if TYPE_CHECKING:
     from openjiuwen.harness.revert.manager import RevertManager
@@ -84,16 +85,23 @@ def render_rounds(rounds: list[RoundView]) -> str:
     return "\n".join(lines) or "no operations yet"
 
 
-def render_plan(plan: RevertPlan) -> str:
+def render_plan(plan: RevertPlan, language: str = "en") -> str:
     """What the person is asked to confirm."""
-    lines = [f"Revert requested by the model: {plan.reason}" if plan.reason else "Revert requested by the model"]
+    cn = language != "en"
+    title = "模型申请撤销" if cn else "Revert requested by the model"
+    lines = [title + (("：" if cn else ": ") + plan.reason if plan.reason else "")]
     for op in plan.operations:
-        tag = " (taken along: it changed the same things later)" if op.pulled_in else ""
-        lines.append(f"#{op.op_id} {op.tool_name}: {op.args_summary}{tag}")
-        lines.extend(f"  - {action.kind.value} {action.target}" for action in op.actions)
-        lines.extend(f"  ! cannot revert: {reason}" for reason in op.blockers)
+        lines.extend(["", f"#{op.op_id} {op.tool_name}: {op.args_summary}"])
+        if op.pulled_in:
+            shared = ", ".join(op.shared)
+            lines.append(f"连带撤销：在 #{op.pulled_by} 之后也改了 {shared}" if cn
+                         else f"Included because it changed {shared} after #{op.pulled_by}")
+        lines.extend(f"  - {plan_action(action, cn)}" for action in op.actions)
+        prefix = "  ! 无法撤销：" if cn else "  ! cannot revert: "
+        lines.extend(prefix + blocker_text(reason, cn) for reason in op.blockers)
     if plan.changed_after:
-        lines.append("Changed by someone after the agent, kept as they are: " + ", ".join(plan.changed_after))
+        prefix = "保留之后被改过的路径：" if cn else "Changed by someone after the agent, kept as they are: "
+        lines.extend(["", prefix + ", ".join(plan.changed_after)])
     return "\n".join(lines)
 
 
@@ -164,11 +172,9 @@ class RevertConfirmRail(ConfirmInterruptRail):
         self._plans: dict[str, str] = {}
         """Plan shown for each paused call, by tool call id."""
 
-    def _options(self) -> list[dict[str, str]]:
+    def _options(self, language: str) -> list[dict[str, str]]:
         """Approve once or reject: a host must not offer to remember the answer, every revert is asked."""
-        agent = self._manager.rail().deep_agent
-        language = getattr(getattr(agent, "system_prompt_builder", None), "language", "cn")
-        texts = _TEXTS["en" if language == "en" else "cn"]
+        texts = _TEXTS[language]
         return [{"label": texts[key][0], "value": value, "description": texts[key][1]}
                 for key, value in (("approve", "allow_once"), ("reject", "reject"))]
 
@@ -190,9 +196,12 @@ class RevertConfirmRail(ConfirmInterruptRail):
             except Exception as exc:  # Bad numbers or a greyed operation: tell the model, ask nobody.
                 return self.reject(tool_result=f"Revert was not planned: {exc}")
             self._plans[call_id] = plan.plan_id
+            agent = self._manager.rail().deep_agent
+            configured = getattr(getattr(agent, "system_prompt_builder", None), "language", "cn")
+            language = "en" if str(configured).lower().startswith("en") else "cn"
             return self.interrupt(InterruptRequest(
-                message=render_plan(plan), payload_schema=self.request.payload_schema,
-                ui_options=self._options(), metadata={"revert_plan": plan.model_dump(mode="json")},
+                message=render_plan(plan, language), payload_schema=self.request.payload_schema,
+                ui_options=self._options(language), metadata={"revert_plan": plan.model_dump(mode="json")},
             ))
         plan_id = self._plans.pop(call_id, None)
         payload = user_input.model_dump() if isinstance(user_input, ConfirmPayload) else user_input
