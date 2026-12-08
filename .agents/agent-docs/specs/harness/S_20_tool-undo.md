@@ -52,6 +52,7 @@ files:
    的只读调用（统一 `cron` 工具的 `status`、`list`、`runs`，见不变量 19）不扫描也不进清单；其余调用在
    `BEFORE_TOOL_CALL` 与 `AFTER_TOOL_CALL`/`ON_TOOL_EXCEPTION` 各扫描一次工作区，两次清单之差即该调用的路径改动。
    `prepare_agent` 把这些工具卡片设为 `parallel_safe=False`，使同一步内可能写入的调用逐个执行，改动归属准确。
+   框架的 `ToolCallTool` 转发到实际工具时，由实际工具负责记录。通过分发器创建定时任务只占一个操作编号，只读查询不占编号。
 3. **记录先于执行**：意图记录写不进存储时，该调用被跳过（`_skip_tool_calls`），返回错误结果给模型。
 4. **不经确认不执行**：`plan_revert` 只计算并保存撤销单；`apply_revert` 才执行。`initiator=HUMAN` 时会话须没有正在运行的轮。
    `apply_revert` 先用相同选择重算撤销单，`signature` 与确认时不同则拒绝且不做任何改动。
@@ -149,6 +150,8 @@ files:
 | `AFTER_INVOKE`（外层） | 1 | 清掉本会话的执行中标记（不变量 13）、保存最新扫描为基线、发 `ROUND_READY`（附本轮 `RoundView`） |
 
 ### 模型工具（`harness/revert/tool.py`）
+
+模型申请撤销时，确认卡按当前 Agent 语言显示动作、连带原因、已知阻碍和默认保留的路径。定时任务的删除动作显示实际任务 ID，选项和动作使用同一语言。
 
 `model_tool` 为真时 `RevertRail.init` 注册两个工具（卸载时按卡片身份移除）：
 
