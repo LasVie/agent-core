@@ -25,7 +25,6 @@ import json
 import os
 import shutil
 import time
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -105,7 +104,7 @@ from openjiuwen.harness.revert.presentation import FROM_LISTS, MODEL_GIVEN, acti
 from openjiuwen.harness.revert.processes import process_start_time, stop_process_group
 from openjiuwen.harness.revert.reasons import IN_SANDBOX, LIST_UNREAD_AFTER, LIST_UNREAD_BEFORE
 from openjiuwen.harness.revert.rail import RevertRail
-from openjiuwen.harness.revert.store import RevertStore
+from openjiuwen.harness.revert.store import RevertStore, owner_key
 from openjiuwen.harness.revert.tool import RevertConfirmRail
 from openjiuwen.harness.revert.workspace import (
     DEFAULT_BUILD_OUTPUT_DIRS,
@@ -175,6 +174,8 @@ class RevertManager:
             at ``storage_dir/revert.db``.
         storage_dir: Directory for revert data, outside the workspace and ideally on
             the same volume so files can be cloned. Defaults to ``~/.openjiuwen/revert``.
+        storage_owner: Stable host session id owning the snapshots, plans and records, also used
+            to delete them. Defaults to the DeepAgent session id.
         workspace_root: The directory to scan, when the agent edits another
             directory than its workspace (the CLI edits the current directory).
         dependency_dirs: Directory names left out of the scans at any depth; their
@@ -204,6 +205,7 @@ class RevertManager:
         kv_store: BaseKVStore | None = None,
         storage_dir: str | Path | None = None,
         workspace_root: str | Path | None = None,
+        storage_owner: str | None = None,
         dependency_dirs: frozenset[str] = DEFAULT_DEPENDENCY_DIRS,
         build_output_dirs: frozenset[str] = DEFAULT_BUILD_OUTPUT_DIRS,
         file_size_cap: int | None = DEFAULT_FILE_SIZE_CAP,
@@ -216,6 +218,11 @@ class RevertManager:
         command_check: Callable[["DeepAgent", str], str | None] | None = None,
     ):
         self._storage_dir = Path(storage_dir).expanduser().resolve() if storage_dir else DEFAULT_STORAGE_DIR
+        self._storage_owner = storage_owner
+        self._deleted_owners: set[str] = set()
+        self._snapshot_owner: str | None = None
+        self._backup_tasks: dict[str | None, set[asyncio.Task]] = {}
+        self._workspace_config: tuple[Path, frozenset[str]] | None = None
         self._kv_store = kv_store
         self._store: RevertStore | None = None
         self._workspace_root = Path(workspace_root).expanduser().resolve() if workspace_root else None
@@ -310,12 +317,13 @@ class RevertManager:
         if sandboxed:
             if self._workspace_lock is not None:
                 self._workspace_lock.release()
+            self._workspace_config = self._snapshot_owner = None
             self._workspace, self._outside_objects, self._workspace_lock = None, None, None
             logger.warning("revert: the workspace is in a sandbox; its files cannot be reverted")
             return
         root = Path(workspace_root).expanduser().resolve()
         key = hashlib.sha256(str(root).encode()).hexdigest()[:16]
-        if self._workspace is not None and self._workspace.root == root:
+        if self._workspace_config == (root, kept_dirs):
             return
         self._workspace_key = key
         lock_path = self._storage_dir / "locks" / f"{key}.lock"
@@ -323,11 +331,21 @@ class RevertManager:
             if self._workspace_lock is not None:
                 self._workspace_lock.release()
             self._workspace_lock = WorkspaceLock(lock_path)
-        objects = ObjectStore(self._storage_dir / "objects" / key, size_cap=self._file_size_cap,
-                              use_clones=self._use_clones)
-        # Same objects, own instance: an outside file on another volume must not turn clones off here.
-        self._outside_objects = ObjectStore(self._storage_dir / "objects" / key, size_cap=None,
-                                            use_clones=self._use_clones)
+        self._workspace_config = (root, kept_dirs)
+        self._snapshot_owner = None
+        self._workspace = self._outside_objects = None
+        if self._storage_owner:
+            self._select_snapshot(self._storage_owner)
+
+    def _select_snapshot(self, session_id: str) -> None:
+        owner = self._storage_owner or session_id
+        if self._workspace_config is None or self._snapshot_owner == owner:
+            return
+        root, kept_dirs = self._workspace_config
+        self._snapshot_owner = owner
+        directory = self._storage_dir / "objects" / owner_key(owner)
+        objects = ObjectStore(directory, size_cap=self._file_size_cap, use_clones=self._use_clones)
+        self._outside_objects = ObjectStore(directory, size_cap=None, use_clones=self._use_clones)
         self._workspace = WorkspaceSnapshot(root, objects, dependency_dirs=self._dependency_dirs,
                                             build_output_dirs=self._build_output_dirs, kept_dirs=kept_dirs)
         self._baseline, self._baseline_task, self._envs = None, None, {}
@@ -357,10 +375,54 @@ class RevertManager:
         """Let another session record and revert in this workspace; False when ``session_id`` did not hold it."""
         return self._workspace_lock is not None and self._workspace_lock.release(session_id)
 
+    def block_session(self, session_id: str) -> None:
+        """Fence new rounds and confirmations once the host accepts permanent deletion."""
+        if self._storage_owner is not None and session_id != self._storage_owner:
+            raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR,
+                              error_msg=f"expected the storage owner {self._storage_owner}, got {session_id}")
+        self._deleted_owners.add(session_id)
+
+    async def drain_reverts(self, session_id: str) -> None:
+        """Fence new reverts and wait for any admitted confirmation before disposing its agent."""
+        self.block_session(session_id)
+        async with self._session_lock(session_id):
+            return
+
     async def delete_session(self, session_id: str) -> None:
-        """Delete a session's records. Stored file content is kept for other sessions of the workspace."""
-        await self._revert_store().delete_session(session_id)
-        self.release_session(session_id)
+        """Permanently purge this owner's revert records and private file copies after its round stops."""
+        self.block_session(session_id)
+        async with self._session_lock(session_id):
+            if (self._storage_owner and self._running) or session_id in self._running:
+                raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg="the agent is running")
+            if self._snapshot_owner == session_id and self._baseline_task is not None:
+                await asyncio.shield(self._baseline_task)
+            copies = self._backup_tasks.get(session_id, ())
+            if copies:
+                await asyncio.gather(*(asyncio.shield(task) for task in tuple(copies)), return_exceptions=True)
+            self._backup_tasks.pop(session_id, None)
+            directory = self._storage_dir / "objects" / owner_key(session_id)
+            try:
+                await asyncio.to_thread(shutil.rmtree, directory)
+            except FileNotFoundError:
+                if directory.exists():
+                    raise
+            await self._revert_store().delete_session(session_id)
+            if self._snapshot_owner == session_id:
+                self._workspace = self._outside_objects = self._baseline = self._baseline_task = None
+                self._snapshot_owner = None
+                self._envs.clear()
+            if self._storage_owner and self._workspace_lock is not None:
+                self._workspace_lock.release()
+            else:
+                self.release_session(session_id)
+
+    async def stored_session_id(self, owner: str) -> str | None:
+        """Look up a host chat's last bound Core session without attaching an agent."""
+        return await self._revert_store().records_id(owner)
+
+    def _require_live(self, session_id: str) -> None:
+        if (self._storage_owner or session_id) in self._deleted_owners:
+            raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg="the session was deleted")
 
     # ---------------------------------------------------------------- listing
 
@@ -400,7 +462,10 @@ class RevertManager:
     def _blockers(self, session_id: str, record: OperationRecord) -> list[str]:
         if record.status == OpStatus.INTENDED and (session_id, record.op_id) in self._inflight:
             return ["it is still running"]
+        owner = self._storage_owner or session_id
         objects = self._workspace.objects if self._workspace is not None else None
+        if self._workspace_config and self._snapshot_owner != owner:
+            objects = ObjectStore(self._storage_dir / "objects" / owner_key(owner), size_cap=self._file_size_cap)
         return planning.blockers(record, objects.has if objects is not None else (lambda _d: False))
 
     # --------------------------------------------------------------- planning
@@ -417,13 +482,18 @@ class RevertManager:
         if initiator == Initiator.HUMAN and session_id in self._running:
             raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR,
                               error_msg="the agent is running; revert after the round ends")
-        plan = await self._build_plan(session_id, sorted(set(op_ids)), initiator, reason)
-        await self._revert_store().put_plan(plan)
-        return plan
+        async with self._session_lock(session_id):
+            self._require_live(session_id)
+            plan = await self._build_plan(session_id, sorted(set(op_ids)), initiator, reason)
+            await self._revert_store().put_plan(plan)
+            return plan
 
     async def _build_plan(
         self, session_id: str, selected: list[int], initiator: Initiator, reason: str,
     ) -> RevertPlan:
+        if self._workspace_lock is not None and self._workspace_lock.holder not in (None, session_id):
+            raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg="another session holds the workspace")
+        self._select_snapshot(session_id)
         records = [r for r in await self._revert_store().ops(session_id) if (session_id, r.op_id) not in self._inflight]
         known = {r.op_id: r for r in records}
         for op_id in selected:
@@ -461,8 +531,8 @@ class RevertManager:
         await self._mark_later_changes(list(zip(ordered, operations)))
         changed_after = {key for op in operations for action in op.actions for key in action.overwrites}
         plan = RevertPlan(
-            plan_id=uuid.uuid4().hex, session_id=session_id, initiator=initiator, reason=reason, selected=selected,
-            operations=operations, changed_after=sorted(changed_after),
+            plan_id=self._revert_store().new_plan_id(session_id), session_id=session_id, initiator=initiator,
+            reason=reason, selected=selected, operations=operations, changed_after=sorted(changed_after),
         )
         plan.signature = _signature(plan)
         return plan
@@ -541,9 +611,14 @@ class RevertManager:
         plan = await store.get_plan(plan_id)
         if plan is None or plan.status != RevertStatus.PLANNED:
             raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg=f"revert {plan_id} is not waiting")
-        plan.status = RevertStatus.DECLINED
-        await store.put_plan(plan)
-        return plan
+        async with self._session_lock(plan.session_id):
+            self._require_live(plan.session_id)
+            plan = await store.get_plan(plan_id)
+            if plan is None or plan.status != RevertStatus.PLANNED:
+                raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg=f"revert {plan_id} is not waiting")
+            plan.status = RevertStatus.DECLINED
+            await store.put_plan(plan)
+            return plan
 
     # ---------------------------------------------------------------- applying
 
@@ -563,6 +638,10 @@ class RevertManager:
             raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR,
                               error_msg="the agent is running; revert after the round ends")
         async with self._session_lock(session_id):
+            self._require_live(session_id)
+            plan = await store.get_plan(approval.plan_id)
+            if plan is None or plan.status != RevertStatus.PLANNED:
+                raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg="revert is no longer waiting")
             fresh = await self._build_plan(session_id, plan.selected, plan.initiator, plan.reason)
             if fresh.signature != plan.signature:
                 plan.status = RevertStatus.DECLINED
@@ -605,11 +684,11 @@ class RevertManager:
             done = all(op.reverted and not op.partial for op in plan.operations)
             plan.status = RevertStatus.COMPLETED if done else RevertStatus.PARTIAL
             await store.put_plan(plan)
-        result = RevertResult(plan_id=plan.plan_id, session_id=session_id, status=plan.status,
-                            revert_op_id=revert_record.op_id, operations=plan.operations,
-                            note=self._note(plan, records))
-        if plan.initiator == Initiator.HUMAN:
-            await store.add_note(session_id, result.note, note_id=plan.plan_id)
+            result = RevertResult(plan_id=plan.plan_id, session_id=session_id, status=plan.status,
+                                revert_op_id=revert_record.op_id, operations=plan.operations,
+                                note=self._note(plan, records))
+            if plan.initiator == Initiator.HUMAN:
+                await store.add_note(session_id, result.note, note_id=plan.plan_id)
         kind = RevertEventKind.REVERT_APPLIED if done else RevertEventKind.REVERT_PARTIAL
         await self._emit(RevertEvent(kind=kind, session_id=session_id, round=revert_record.round, result=result))
         return result
@@ -782,7 +861,8 @@ class RevertManager:
             overwritten = {key: kind for a in done for key, kind in a.overwrites.items()}
             if overwritten:
                 items.append(("覆盖或删除了之后的人为改动：" if cn
-                              else "overwrote or deleted later changes by someone else: ") + later_text(overwritten, cn))
+                              else "overwrote or deleted later changes by someone else: ")
+                             + later_text(overwritten, cn))
             unchecked = unchecked_text(done, cn)
             if unchecked:
                 items.append(("调用后的状态没有记下，无法确认是否覆盖了之后的人为改动：" if cn
@@ -835,6 +915,7 @@ class RevertManager:
     async def begin_round(self, session: "Session", deep_agent: "DeepAgent", query: Any = None) -> None:
         """Hold the workspace, number the round, prepare the first scan."""
         session_id = session.get_session_id()
+        self._require_live(session_id)
         if self._workspace_lock is not None:
             refusal = self._workspace_lock.claim(session_id)
             if refusal is not None:
@@ -845,20 +926,35 @@ class RevertManager:
                         kind=RevertEventKind.UNAVAILABLE, session_id=session_id, detail=refusal,
                     ))
                 return
+        self._select_snapshot(session_id)
         self._unavailable.pop(session_id, None)
         self._running.add(session_id)
         store = self._revert_store()
-        number = await store.next_round(session_id)
-        await store.put_round(RoundRecord(session_id=session_id, round=number, query=_query_text(query)))
-        if self._workspace is not None and self._baseline is None and self._baseline_task is None:
-            self._baseline_task = asyncio.create_task(self._first_scan(), name="revert-first-scan")
+        try:
+            if self._storage_owner:
+                await store.bind_records(session_id)
+            number = await store.next_round(session_id)
+            await store.put_round(RoundRecord(session_id=session_id, round=number, query=_query_text(query)))
+            if self._workspace is not None and self._baseline is None and self._baseline_task is None:
+                self._baseline_task = asyncio.create_task(self._first_scan(session_id), name="revert-first-scan")
+        except BaseException:
+            self._running.discard(session_id)
+            self.release_session(session_id)
+            raise
 
     async def end_round(self, session: "Session") -> None:
         """Mark the session idle, keep the latest scan, and publish the round's revert list."""
         session_id = session.get_session_id()
         if session_id not in self._running:
             return
-        self._running.discard(session_id)
+        try:  # The first scan may still run; deleting the session waits for it.
+            event = await self._finish_round(session_id)
+        finally:
+            self._running.discard(session_id)
+
+        await self._emit(event)
+
+    async def _finish_round(self, session_id: str) -> RevertEvent:
         # A call still without an outcome was cancelled with its round: its after-call hooks never ran.
         self._inflight = {key for key in self._inflight if key[0] != session_id}
         store = self._revert_store()
@@ -868,11 +964,11 @@ class RevertManager:
             record.ended_at = time.time()
             await store.put_round(record)
         if self._workspace is not None and self._baseline is not None:
-            await store.put_baseline(self._workspace_key, ManifestRecord.build("baseline", self._baseline, None))
+            baseline = ManifestRecord.build("baseline", self._baseline, None)
+            await store.put_baseline(session_id, self._workspace_key, baseline)
         views = await self.list_rounds(session_id, limit=1)
         view = views[0] if views and views[0].round == number else None
-        await self._emit(RevertEvent(kind=RevertEventKind.ROUND_READY, session_id=session_id, round=number,
-                                   round_view=view))
+        return RevertEvent(kind=RevertEventKind.ROUND_READY, session_id=session_id, round=number, round_view=view)
 
     async def before_tool(self, session: "Session", ctx: "AgentCallbackContext") -> None:
         """Scan before a call that may change something, back up its declared outside paths, record its intent.
@@ -977,7 +1073,7 @@ class RevertManager:
                 record.cwd = str(call_dir) if call_dir is not None else None
             cwd = call_dir or (self._workspace.root if self._workspace is not None else Path.cwd())
         if declared:
-            record.external_backups = await asyncio.to_thread(self._back_up, declared, cwd)
+            record.external_backups = await self._back_up(declared, cwd)
             await self._revert_store().put_op(record)
         return _Before(record=record, manifest=manifest, envs=envs, global_before=global_before)
 
@@ -1049,11 +1145,11 @@ class RevertManager:
         resolved = resolve_paths([target], root)
         return [target] if any(p != root and root not in p.parents for p in resolved) else []
 
-    def _back_up(self, declared: list[str], cwd: Path) -> list[PathBackup]:
+    async def _back_up(self, declared: list[str], cwd: Path) -> list[PathBackup]:
         if self._workspace is None or self._outside_objects is None:
             return [PathBackup(path=path, error=IN_SANDBOX) for path in declared]
-        return back_up_paths(declared, cwd, self._workspace.root, self._storage_dir, self._outside_objects,
-                             self._file_size_cap)
+        return await self._save_files(back_up_paths, declared, cwd, self._workspace.root, self._storage_dir,
+                                      self._outside_objects, self._file_size_cap)
 
     def _mcp_card(self, tool_name: str) -> McpToolCard | None:
         """The card an MCP server listed for a model-facing tool name; else ``None``."""
@@ -1070,12 +1166,20 @@ class RevertManager:
 
     # ---------------------------------------------------------------- scanning
 
-    async def _first_scan(self) -> None:
+    async def _save_files(self, function, *args):
+        # Cancelling a tool does not stop its filesystem thread. Keep it until purge can join it.
+        task = asyncio.create_task(asyncio.to_thread(function, *args))
+        pending = self._backup_tasks.setdefault(self._snapshot_owner, set())
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+        return await asyncio.shield(task)
+
+    async def _first_scan(self, session_id: str) -> None:
         """The first scan of the session: reuse the stored one's digests, then scan."""
         try:
-            stored = await self._revert_store().get_baseline(self._workspace_key)
+            stored = await self._revert_store().get_baseline(session_id, self._workspace_key)
             cache = stored.apply(None) if stored is not None else None
-            manifest = await asyncio.to_thread(self._workspace.scan, cache)
+            manifest = await self._save_files(self._workspace.scan, cache)
             async with self._scan_lock:
                 if self._baseline is None:
                     self._baseline = manifest
@@ -1087,7 +1191,7 @@ class RevertManager:
         if self._baseline_task is not None:
             await asyncio.shield(self._baseline_task)
         async with self._scan_lock:
-            manifest = await asyncio.to_thread(self._workspace.scan, self._baseline)
+            manifest = await self._save_files(self._workspace.scan, self._baseline)
             self._baseline = manifest
             return manifest
 
@@ -1118,11 +1222,11 @@ class RevertManager:
                 self._storage_dir.mkdir(parents=True, exist_ok=True)
                 engine = create_async_engine(f"sqlite+aiosqlite:///{self._storage_dir / _DB_FILENAME}")
                 self._kv_store = DbBasedKVStore(engine)
-            self._store = RevertStore(self._kv_store)
+            self._store = RevertStore(self._kv_store, self._storage_owner)
         return self._store
 
     def _session_lock(self, session_id: str) -> asyncio.Lock:
-        return self._session_locks.setdefault(session_id, asyncio.Lock())
+        return self._session_locks.setdefault(self._storage_owner or session_id, asyncio.Lock())
 
     async def give_notes(self, session: "Session", deep_agent: "DeepAgent", context: Any = None) -> None:
         """Put the session's pending revert notes into the model context of the round; they leave the queue once
