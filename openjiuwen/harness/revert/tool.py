@@ -75,6 +75,8 @@ def render_rounds(rounds: list[RoundView]) -> str:
                 state = f"reverted by #{op.reverted_by}"
             elif op.revertible:
                 state = "revertible: " + "; ".join(op.revert)
+                if op.reason:  # Part of it cannot be reverted and stays.
+                    state += f" — stays after the revert: {op.reason}"
             else:
                 state = f"cannot be reverted: {op.reason}"
             what = f"revert of {', '.join(f'#{n}' for n in op.revert_of)}" if op.revert_of else op.args_summary

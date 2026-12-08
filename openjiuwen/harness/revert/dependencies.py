@@ -426,29 +426,44 @@ def _conda_selector(args: list[str]) -> str | None:
     return selector
 
 
-def global_manager(command: str) -> str | None:
-    """The global package manager a shell command installs with: ``npm``, ``pnpm``, ``yarn``, ``brew``,
-    ``pip:<program>`` or ``conda:<selector>`` (``resolve_global`` turns the selector into a prefix)."""
+def global_managers(command: str) -> list[str]:
+    """Every global package manager a shell command installs with, in the order they first appear:
+    ``npm``, ``pnpm``, ``yarn``, ``brew``, ``pip:<program>`` or ``conda:<selector>`` (``resolve_global``
+    turns the selector into a prefix)."""
+    managers: list[str] = []
     for argv in simple_commands(command):
         program, args = split_program(argv)
-        if program in ("conda", "mamba"):
-            selector = _conda_selector(args)
-            if selector is not None:
-                return f"conda:{selector}"
-        if program == "npm" and args[:1] and args[0] in ("i", "install", "add", "uninstall", "remove", "rm") \
-                and ("-g" in args or "--global" in args):
-            return "npm"
-        if program == "pnpm" and args[:1] and args[0] in _PNPM_GLOBAL_VERBS and ("-g" in args or "--global" in args):
-            return "pnpm"
-        if program == "yarn" and args[:1] == ["global"] and args[1:2] and args[1] in ("add", "remove", "upgrade"):
-            return "yarn"
-        if program == "brew" and args[:1] and args[0] in ("install", "uninstall", "upgrade", "reinstall"):
-            return "brew"
-        pip_args = args[2:] if program.startswith("python") and args[:2] == ["-m", "pip"] else (
-            args if program in ("pip", "pip3") else None)
-        if pip_args is not None and pip_args[:1] and pip_args[0] in ("install", "uninstall") \
-                and not os.environ.get("VIRTUAL_ENV"):
-            return f"pip:{program}" if program in ("pip", "pip3") else f"pip:{program} -m pip"
+        path = argv[len(argv) - len(args) - 1] if program else ""  # The program as written, e.g. .venv/bin/pip.
+        manager = _global_manager_of(program, args, path)
+        if manager is not None and manager not in managers:
+            managers.append(manager)
+    return managers
+
+
+def _global_manager_of(program: str, args: list[str], path: str) -> str | None:
+    if program in ("conda", "mamba"):
+        selector = _conda_selector(args)
+        if selector is not None:
+            return f"conda:{selector}"
+    if program == "npm" and args[:1] and args[0] in ("i", "install", "add", "uninstall", "remove", "rm") \
+            and ("-g" in args or "--global" in args):
+        return "npm"
+    if program == "pnpm" and args[:1] and args[0] in _PNPM_GLOBAL_VERBS and ("-g" in args or "--global" in args):
+        return "pnpm"
+    if program == "yarn" and args[:1] == ["global"] and args[1:2] and args[1] in ("add", "remove", "upgrade"):
+        return "yarn"
+    if program == "brew" and args[:1] and args[0] in ("install", "uninstall", "upgrade", "reinstall"):
+        return "brew"
+    pip_args = args[2:] if program.startswith("python") and args[:2] == ["-m", "pip"] else (
+        args if program in ("pip", "pip3") else None)
+    if pip_args is not None and pip_args[:1] and pip_args[0] in ("install", "uninstall") \
+            and not os.environ.get("VIRTUAL_ENV"):
+        shown = program
+        if "/" in path:  # Given by its path: a relative one or one in a virtual environment is not global.
+            if not os.path.isabs(path) or (Path(path).parent.parent / "pyvenv.cfg").exists():
+                return None
+            shown = path  # Listed and reverted with the same interpreter.
+        return f"pip:{shown}" if program in ("pip", "pip3") else f"pip:{shown} -m pip"
     return None
 
 

@@ -46,19 +46,35 @@ class EffectCategory(str, Enum):
     """Kept on purpose, never reverted, such as memory writes."""
 
 
+class RevertCheck(BaseModel):
+    """How to read from a revert tool's result whether the revert took effect.
+
+    The tool returns a mapping whose ``field`` says it, for example
+    ``{"status": "pending"}`` from a delete that was only submitted.
+    """
+
+    field: str
+    done: list[str]
+    """Values meaning the effect is gone."""
+    pending: list[str] = Field(default_factory=list)
+    """Values meaning the revert was only submitted and is not confirmed yet."""
+
+
 class EffectDeclaration(BaseModel):
     """How one tool affects the world outside the workspace.
 
     For a reversible tool, ``revert_args`` maps each argument of ``revert_tool`` to a
     path in the original call: ``"result.<key>[.<key>...]"`` reads the tool result,
     ``"args.<key>[.<key>...]"`` reads the call arguments. ``revert_constants`` adds
-    fixed arguments.
+    fixed arguments. Without ``revert_check`` the revert counts as done unless its
+    tool raises, returns ``False`` or reports ``success: false``.
     """
 
     category: EffectCategory
     revert_tool: str | None = None
     revert_args: dict[str, str] = Field(default_factory=dict)
     revert_constants: dict[str, Any] = Field(default_factory=dict)
+    revert_check: RevertCheck | None = None
 
     @model_validator(mode="after")
     def _check_revert(self) -> "EffectDeclaration":
@@ -95,6 +111,9 @@ UNTRACKED_TOOLS = frozenset({*_READS, *_PLANS, *_MEMORY_WRITES, *_REVERT_TOOLS})
 """Tools whose calls are not scanned or listed: they read, plan in the session state, write memory,
 which is kept on purpose and whose directories stay out of the scans, or revert, which records itself."""
 
+CRON_DELETED = RevertCheck(field="status", done=["deleted"], pending=["pending"])
+"""The cron delete receipt: ``deleted`` once the host confirmed it, ``pending`` while only submitted."""
+
 BUILTIN_DECLARATIONS: dict[str, EffectDeclaration] = {
     # Workspace files: the scans around the call find the changes.
     **{name: _NONE for name in ("write_file", "edit_file")},
@@ -102,6 +121,7 @@ BUILTIN_DECLARATIONS: dict[str, EffectDeclaration] = {
     **{name: _RETAINED for name in _MEMORY_WRITES},
     "cron_create_job": EffectDeclaration(
         category=EffectCategory.REVERSIBLE, revert_tool="cron_delete_job", revert_args={"job_id": "result.id"},
+        revert_check=CRON_DELETED,
     ),
 }
 """Built-in harness tools. Shell and code execution are declared per call, see below."""
@@ -137,6 +157,32 @@ class CallDeclaration:
 
     declaration: EffectDeclaration
     detail: str = ""
+    tracked: bool = True
+    """False for a call that only reads, of a tool whose other calls change things: it is neither scanned nor listed."""
+
+
+CRON_TOOL = "cron"
+"""The unified cron tool; what one call does depends on its ``action``."""
+
+_CRON_ACTIONS: dict[str, CallDeclaration] = {
+    "status": CallDeclaration(_NONE, "it only reads the scheduler status", tracked=False),
+    "list": CallDeclaration(_NONE, "it only lists jobs", tracked=False),
+    "runs": CallDeclaration(_NONE, "it only reads the runs of a job", tracked=False),
+    "add": CallDeclaration(EffectDeclaration(
+        category=EffectCategory.REVERSIBLE, revert_tool=CRON_TOOL, revert_args={"jobId": "result.id"},
+        revert_constants={"action": "remove"}, revert_check=CRON_DELETED,
+    )),
+    "update": CallDeclaration(IRREVERSIBLE, "it changed a cron job whose earlier settings were not recorded"),
+    "remove": CallDeclaration(IRREVERSIBLE, "it deleted a cron job, which cannot be brought back"),
+    "run": CallDeclaration(IRREVERSIBLE, "it started a run of a cron job, which cannot be taken back"),
+    "wake": CallDeclaration(IRREVERSIBLE, "it sent a message into the session, which cannot be taken back"),
+}
+"""Each action of the unified cron tool, as the legacy ``cron_*`` tools that do the same are declared."""
+
+
+def _cron_call(args: dict[str, Any]) -> CallDeclaration:
+    action = str(args.get("action") or "").strip().lower()
+    return _CRON_ACTIONS.get(action) or CallDeclaration(IRREVERSIBLE, f"it ran the unknown cron action {action!r}")
 
 
 def simple_commands(command: str) -> list[list[str]]:
@@ -210,8 +256,11 @@ class DeclarationTable:
         """The declaration of one call: the table, or for shell and code the call's own arguments.
 
         ``card`` is the tool's card when the caller has it. An MCP tool the table
-        does not name is without effect when its server marks it read-only.
+        does not name is without effect when its server marks it read-only. The
+        unified cron tool is declared by its ``action``, unless the host declares it.
         """
+        if tool_name == CRON_TOOL and tool_name not in self._overrides:
+            return _cron_call(args)
         if not self.declared_per_call(tool_name):
             if tool_name not in self._table and isinstance(card, McpToolCard):
                 if (getattr(card, "annotations", None) or {}).get("readOnlyHint") is True:
@@ -324,3 +373,26 @@ def is_failure(result: Any) -> bool:
     """A tool result that reports failure instead of raising."""
     success = result.get("success") if isinstance(result, dict) else getattr(result, "success", None)
     return success is False
+
+
+def revert_outcome(tool_name: str, result: Any, check: RevertCheck | None) -> tuple[str, str]:
+    """Whether a revert tool's result shows the revert took effect: ``("done" | "pending" | "failed", message)``.
+
+    A bare ``False`` or ``success: false`` is a failure. With a check, only a value
+    in ``done`` counts as done; a value in ``pending`` or no value at all means the
+    revert is not confirmed, and any other value means it did not take effect.
+    """
+    data = result_data(result)
+    if data is False or is_failure(result):
+        return "failed", f"{tool_name} reported failure: {str(data)[:200]}"
+    if check is None:
+        return "done", ""
+    value = _lookup(data, [check.field])
+    note = _lookup(data, ["message"])
+    told = f"{check.field} = {value}" + (f": {note}" if note else "")
+    if value in check.done:
+        return "done", told
+    if value is None or value in check.pending:
+        unconfirmed = told if value is not None else f"its reply has no {check.field}: {str(data)[:200]}"
+        return "pending", f"{tool_name} did not confirm it took effect ({unconfirmed})"
+    return "failed", f"{tool_name} reported {told}"

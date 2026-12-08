@@ -112,6 +112,19 @@ def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda
     return reasons
 
 
+def refusals(record: OperationRecord, reasons: list[str]) -> list[str]:
+    """Of the operation's ``blockers`` (``reasons``), those that keep it from being chosen directly.
+
+    All of them, unless each is a gap in its global package lists (``generated_cannot``)
+    and something else of it can still be reverted: such an operation is chosen like
+    any other, and its plan lists the gaps that stay.
+    """
+    gaps = set(record.generated_cannot)
+    if reasons and all(reason in gaps for reason in reasons) and summary(record):
+        return []
+    return reasons
+
+
 def closure(records: list[OperationRecord], selected: set[int]) -> list[OperationRecord]:
     """The selected operations and every later one, not yet reverted and not a revert, sharing an object; newest first.
 

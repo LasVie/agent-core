@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import os
 import shutil
 import time
 import uuid
@@ -46,7 +47,7 @@ from openjiuwen.harness.revert.dependencies import (
     diff_packages,
     env_kind,
     fingerprint,
-    global_manager,
+    global_managers,
     global_revert,
     list_global,
     list_packages,
@@ -71,6 +72,7 @@ from openjiuwen.harness.revert.effects import (
     is_failure,
     parse_args,
     result_data,
+    revert_outcome,
 )
 from openjiuwen.harness.revert.external import back_up_paths, changed_since, put_back, record_after, resolve_paths
 from openjiuwen.harness.revert.lock import WorkspaceLock
@@ -124,6 +126,8 @@ _DB_FILENAME = "revert.db"
 _RECORD_KEY = "_revert_record"
 _UNRECORDED = "this call was not run because revert could not record it; check the revert storage"
 _SUMMARY_LIMIT = 300
+_MODEL_GIVEN = "given by the model"
+_FROM_LISTS = "built from the package lists"
 
 EventListener = Callable[[RevertEvent], Any]
 
@@ -153,7 +157,8 @@ class _Before:
     record: OperationRecord
     manifest: Manifest | None
     envs: dict[str, _Env] = field(default_factory=dict)
-    global_before: tuple[str, dict[str, str]] | None = None
+    global_before: dict[str, dict[str, str] | None] = field(default_factory=dict)
+    """Each global package manager the call's command uses, with its package list; ``None``: it could not be read."""
 
 
 class RevertManager:
@@ -342,10 +347,11 @@ class RevertManager:
 
     def _view(self, session_id: str, record: OperationRecord) -> OperationView:
         reasons = self._blockers(session_id, record)
+        refused = planning.refusals(record, reasons)
         interrupted = record.status == OpStatus.INTENDED and (session_id, record.op_id) not in self._inflight
         return OperationView(
             op_id=record.op_id, round=record.round, tool_name=record.tool_name, args_summary=record.args_summary,
-            status=record.status, revertible=not reasons and record.reverted_by is None, reason="; ".join(reasons),
+            status=record.status, revertible=not refused and record.reverted_by is None, reason="; ".join(reasons),
             interrupted=interrupted,
             reverted_by=record.reverted_by, reverted_partly=record.reverted_partly,
             revert_of=record.revert_of, initiator=record.initiator,
@@ -389,7 +395,7 @@ class RevertManager:
             if record.reverted_by is not None:
                 raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR,
                                   error_msg=f"#{op_id} was already reverted by #{record.reverted_by}")
-            blocked = self._blockers(session_id, record)
+            blocked = planning.refusals(record, self._blockers(session_id, record))
             if blocked:  # Only taken along by a newer choice; then its revertible part runs.
                 raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR,
                                   error_msg=f"#{op_id} cannot be reverted: {'; '.join(blocked)}")
@@ -449,10 +455,14 @@ class RevertManager:
         if record.revert_tool and record.revert_args is not None:
             command = record.revert_args.get("command")
             by_shell = record.revert_tool == SHELL_TOOL
-            add(ActionKind.COMMAND, str(command) if by_shell and command else record.revert_tool,
-                "given by the model" if by_shell else json.dumps(record.revert_args, default=str))
+            if by_shell:
+                where = f"runs in {record.cwd}" if record.cwd else "the directory it ran in was not recorded"
+                detail = f"{_MODEL_GIVEN}; {where}"
+            else:
+                detail = json.dumps(record.revert_args, default=str)
+            add(ActionKind.COMMAND, str(command) if by_shell and command else record.revert_tool, detail)
         for command in record.generated_revert:
-            add(ActionKind.COMMAND, command, "built from the package lists")
+            add(ActionKind.COMMAND, command, _FROM_LISTS)
         for change in planning.path_changes(record):
             if change.before is None:
                 add(ActionKind.DELETE, change.key)
@@ -530,7 +540,8 @@ class RevertManager:
                 outcomes = [a.outcome for a in planned.actions]
                 if EffectOutcome.FAILED in outcomes:
                     failed_objects |= planning.objects(record)
-                elif EffectOutcome.CANCELLED not in outcomes:
+                elif EffectOutcome.CANCELLED not in outcomes and EffectOutcome.PENDING not in outcomes:
+                    # A submitted but unconfirmed revert leaves it revertible: it can be tried again.
                     planned.reverted = True
                     # What it could not undo stays: an effect outside the workspace, or a path left in place.
                     planned.partial = bool(planned.blockers) or any(o in _LEFT for o in outcomes)
@@ -565,10 +576,7 @@ class RevertManager:
                 message = await asyncio.to_thread(stop_process_group, record.pid, record.pid_started)
                 action.outcome, action.message = EffectOutcome.REVERTED, message
             elif action.kind == ActionKind.COMMAND:
-                error = await self._run_command(record, action)
-                action.outcome, action.message = (
-                    (EffectOutcome.FAILED, error) if error else (EffectOutcome.REVERTED, "")
-                )
+                action.outcome, action.message = await self._run_command(record, action)
             elif action.kind in (ActionKind.WRITE, ActionKind.DELETE, ActionKind.MODE):
                 if action.target in plan.changed_after and action.target not in approval.include_changed:
                     action.outcome, action.message = EffectOutcome.KEPT, "changed after the agent; kept as it is"
@@ -632,25 +640,42 @@ class RevertManager:
         step = PackageChange(env=env, remove=diff.remove, install=diff.install)
         return await asyncio.to_thread(restore_environment, root, step, target)
 
-    async def _run_command(self, record: OperationRecord, action: RevertAction) -> str | None:
-        """Run one revert command or tool through the agent's tool environment, without the model."""
-        if record.revert_tool and action.detail != "built from the package lists":
+    async def _run_command(self, record: OperationRecord, action: RevertAction) -> tuple[EffectOutcome, str]:
+        """Run one revert command or tool through the agent's tool environment, without the model.
+
+        A model-given reverse command runs in the directory its call ran in, and not at all
+        when that directory is unknown or gone. A command built from the package lists runs
+        in the workspace.
+        """
+        generated = action.detail == _FROM_LISTS
+        check = None if generated else record.revert_check
+        if record.revert_tool and not generated:
             tool_name, args = record.revert_tool, dict(record.revert_args or {})
         else:
             tool_name, args = SHELL_TOOL, {"command": action.target}
         if tool_name == SHELL_TOOL:
             blocked = self._blocked_command(str(args.get("command") or ""))
             if blocked is not None:
-                return blocked
-            if self._workspace is not None:
+                return EffectOutcome.FAILED, blocked
+            if not generated:
+                if not record.cwd:
+                    return EffectOutcome.FAILED, (
+                        "the record does not say which directory the call ran in, so its reverse command was not "
+                        "run; run it by hand in that directory")
+                if not await asyncio.to_thread(Path(record.cwd).is_dir):
+                    return EffectOutcome.FAILED, (
+                        f"the directory the call ran in, {record.cwd}, no longer exists, so its reverse command "
+                        "was not run")
+                args["workdir"] = record.cwd
+            elif self._workspace is not None:
                 args.setdefault("workdir", str(self._workspace.root))
         try:
             result = await self._invoke_tool(tool_name, args)
         except Exception as exc:  # Reported on the action; the other objects are still reverted.
-            return f"{tool_name} raised {type(exc).__name__}: {exc}"[:300]
-        if is_failure(result):
-            return f"{tool_name} reported failure: {str(result_data(result))[:200]}"
-        return None
+            return EffectOutcome.FAILED, f"{tool_name} raised {type(exc).__name__}: {exc}"[:300]
+        outcome, message = revert_outcome(tool_name, result, check)
+        return {"done": EffectOutcome.REVERTED, "pending": EffectOutcome.PENDING}.get(
+            outcome, EffectOutcome.FAILED), message
 
     def _blocked_command(self, command: str) -> str | None:
         """Check a command again before it runs unattended."""
@@ -709,9 +734,14 @@ class RevertManager:
                            else f" (taken along: it changed {objs} after #{planned.pulled_by})")
             items = [_action_text(a, cn) for a in planned.actions if a.outcome == EffectOutcome.REVERTED]
             items += [_kept_text(a, cn) for a in planned.actions if a.outcome in _LEFT]
+            items += [(f"已提交、尚未确认：{_action_text(a, cn, done=False)}（{a.message}）；它的效果可能还在" if cn
+                       else f"submitted, not confirmed: {_action_text(a, cn, done=False)} ({a.message}); "
+                            "its effect may still be there")
+                      for a in planned.actions if a.outcome == EffectOutcome.PENDING]
             items += [(f"没有完成：{_action_text(a, cn, done=False)}（{a.message or a.outcome.value}）" if cn
                        else f"not done: {_action_text(a, cn, done=False)} ({a.message or a.outcome.value})")
-                      for a in planned.actions if a.outcome not in (EffectOutcome.REVERTED, None, *_LEFT)]
+                      for a in planned.actions
+                      if a.outcome not in (EffectOutcome.REVERTED, EffectOutcome.PENDING, None, *_LEFT)]
             if planned.blockers:
                 reasons = "；".join(planned.blockers) if cn else "; ".join(planned.blockers)
                 if planned.irreversible:
@@ -724,15 +754,19 @@ class RevertManager:
             else:
                 lines.append(f"- round {number} {what} — {status}: {'; '.join(items)}")
         completed = plan.status == RevertStatus.COMPLETED
+        pending = any(a.outcome == EffectOutcome.PENDING for op in plan.operations for a in op.actions)
         if cn:
             who = "用户撤销了下列操作" if plan.initiator == Initiator.HUMAN else "已按你的请求撤销下列操作"
             head = (f"[撤销] {who}。写明“已…”的改动已经撤掉，之后不要再依赖它们；"
-                    "写明“已保留”“仍然有效”的部分还在：\n")
-            return head + "\n".join(lines) + f"\n整体结果：{'全部完成' if completed else '部分完成'}。"
+                    "写明“已保留”“仍然有效”“尚未确认”的部分还在或可能还在：\n")
+            overall = "全部完成" if completed else "部分完成（有撤销已提交、尚未确认）" if pending else "部分完成"
+            return head + "\n".join(lines) + f"\n整体结果：{overall}。"
         who = "The user reverted these operations" if plan.initiator == Initiator.HUMAN else "Reverted as you asked"
         head = (f"[Revert] {who}. What is marked done no longer exists; do not rely on it. "
-                "What is marked kept or still in effect is still there:\n")
-        return head + "\n".join(lines) + f"\nOverall: {'completed' if completed else 'partly done'}."
+                "What is marked kept or still in effect is still there, and what is not confirmed may be:\n")
+        overall = "completed" if completed else "partly done (a revert was submitted, not confirmed)" if pending \
+            else "partly done"
+        return head + "\n".join(lines) + f"\nOverall: {overall}."
 
     # --------------------------------------------------------------- recording
 
@@ -806,6 +840,8 @@ class RevertManager:
             return
         args = parse_args(getattr(inputs, "tool_args", None))
         call = self._declarations.for_call(tool_name, args, card)
+        if not call.tracked:
+            return
         try:
             store = self._revert_store()
             record = OperationRecord(
@@ -847,6 +883,7 @@ class RevertManager:
             if declaration.declaration.category == EffectCategory.REVERSIBLE:
                 record.revert_tool = declaration.declaration.revert_tool
                 record.revert_args = build_revert_args(declaration.declaration, args, None if failed else result)
+                record.revert_check = declaration.declaration.revert_check
                 if record.revert_tool == SHELL_TOOL and not (record.revert_args or {}).get("command"):
                     record.revert_args = None
             data = result_data(result)
@@ -865,26 +902,24 @@ class RevertManager:
         """Scan, list packages and back up outside paths before ``record`` changes anything."""
         manifest = await self._scan() if self._workspace is not None else None
         envs = await self._list_envs(manifest) if manifest is not None else {}
-        managers: list[str] = []
+        global_before: dict[str, dict[str, str] | None] = {}
         if args is not None and record.tool_name == SHELL_TOOL:
-            manager = global_manager(str(args.get("command") or ""))
-            if manager is not None and manager.startswith("conda:"):  # Asks conda where the environment is.
-                root = self._workspace.root if self._workspace is not None else None
-                manager = await asyncio.to_thread(resolve_global, manager, root)
-            if manager is not None:
-                managers.append(manager)
-        global_before = None
-        if managers:
-            manager = managers[0]
-            listed = await asyncio.to_thread(list_global, manager)
-            if listed is not None:
-                global_before = (manager, listed)
+            for manager in global_managers(str(args.get("command") or "")):
+                if manager.startswith("conda:"):  # Asks conda where the environment is.
+                    root = self._workspace.root if self._workspace is not None else None
+                    manager = await asyncio.to_thread(resolve_global, manager, root)
+                if manager is not None and manager not in global_before:
+                    global_before[manager] = await asyncio.to_thread(list_global, manager)
         declared: list[str] = []
         if args is not None:
-            paths = args.get(EXTERNAL_PATHS_ARG) if self._declarations.declared_per_call(record.tool_name) else None
+            per_call = self._declarations.declared_per_call(record.tool_name)
+            paths = args.get(EXTERNAL_PATHS_ARG) if per_call else None
             declared = [p for p in paths if isinstance(p, str)] if isinstance(paths, list) else []
             declared += self._outside_file(record.tool_name, args)
-            cwd = Path(str(args.get("workdir") or (self._workspace.root if self._workspace else Path.cwd())))
+            call_dir = _call_cwd(args) if per_call else None
+            if per_call:  # Where the command runs: its reverse command runs there too.
+                record.cwd = str(call_dir) if call_dir is not None else None
+            cwd = call_dir or (self._workspace.root if self._workspace is not None else Path.cwd())
         if declared:
             record.external_backups = await asyncio.to_thread(self._back_up, declared, cwd)
             await self._revert_store().put_op(record)
@@ -919,17 +954,24 @@ class RevertManager:
                 if old_list != new_list:
                     packages_before[env] = old_list
             record.packages_before = packages_before
-        if before.global_before is not None:
-            manager, old_global = before.global_before
+        record.generated_revert, record.generated_cannot = [], []
+        for manager, old_global in before.global_before.items():
             new_global = await asyncio.to_thread(list_global, manager)
-            if new_global is not None:
-                command, cannot = global_revert(manager, old_global, new_global)
-                record.generated_revert = [command] if command else []
-                record.generated_cannot = cannot
-                for name in sorted(old_global.keys() | new_global.keys()):
-                    if old_global.get(name) != new_global.get(name):
-                        changes.append(Change(kind=ChangeKind.GLOBAL, key=f"{manager}::{name}",
-                                              before=old_global.get(name), after=new_global.get(name)))
+            if old_global is None or new_global is None:  # No reliable difference: nothing is guessed.
+                when = "before" if old_global is None else "after"
+                record.generated_cannot.append(
+                    f"the {manager} global package list could not be read {when} the call, so what the call "
+                    f"installed, removed or changed with {manager} is unknown and is not reverted")
+                continue
+            command, cannot = global_revert(manager, old_global, new_global)
+            record.generated_revert.extend([command] if command else [])
+            # A conda reason already names its environment.
+            record.generated_cannot.extend(reason if manager.startswith("conda:") else f"{manager}: {reason}"
+                                           for reason in cannot)
+            for name in sorted(old_global.keys() | new_global.keys()):
+                if old_global.get(name) != new_global.get(name):
+                    changes.append(Change(kind=ChangeKind.GLOBAL, key=f"{manager}::{name}",
+                                          before=old_global.get(name), after=new_global.get(name)))
         if record.external_backups:  # Even after a failure: the call may have written part of them.
             record.external_backups = await asyncio.to_thread(
                 lambda: [record_after(b, self._file_size_cap) for b in record.external_backups])
@@ -1070,6 +1112,25 @@ class RevertManager:
             logger.exception("revert: event listener failed on %s", event.kind.value)
 
 
+def _call_cwd(args: dict) -> Path | None:
+    """The directory a shell or code call runs in, resolved as the shell does: its ``workdir``, relative
+    to the agent's current directory, or without one that directory.
+
+    ``None`` when that is unknown: a ``workdir`` that is not a directory as given. The bash tool
+    refuses it on one path (it checks a relative one against the process's directory) and runs
+    it against the agent's directory on the other, so the call may not have run there at all.
+    """
+    from openjiuwen.core.sys_operation.cwd import get_cwd
+
+    base = Path(get_cwd()).expanduser()
+    workdir = args.get("workdir")
+    if not isinstance(workdir, str) or not workdir.strip():
+        return base.resolve()
+    if not os.path.isdir(workdir):
+        return None
+    return (base / Path(workdir).expanduser()).resolve()
+
+
 def _same_entry(left: Entry | None, right: Entry | None) -> bool:
     if left is None or right is None:
         return left is None and right is None
@@ -1115,10 +1176,14 @@ def _action_text(action: RevertAction, cn: bool, *, done: bool = True) -> str:
         return f"{'restored' if done else 'restore'} the permissions of {action.target}/: {action.detail}"
     verb = verbs[action.kind][(0 if done else 1) if cn else (2 if done else 3)]
     text = f"{verb} {action.target}"
+    if action.kind == ActionKind.COMMAND and action.detail and not action.detail.startswith((_MODEL_GIVEN, _FROM_LISTS)):
+        text += f" {action.detail}"  # A revert tool's arguments, e.g. cron_delete_job {"job_id": "…"}.
     if action.kind == ActionKind.RESTORE_ENV and action.detail:  # Which packages went back, e.g. foo 1.1 → 1.0.
         return f"{text}（{action.detail}）" if cn else f"{text} ({action.detail})"
     if action.kind == ActionKind.WRITE and done:
         return f"{text}（回到 #{action.op_id} 之前的内容）" if cn else f"{text} (as before #{action.op_id})"
+    if action.kind == ActionKind.COMMAND and done and action.message:  # What confirmed it, e.g. status = deleted.
+        return f"{text}（{action.message}）" if cn else f"{text} ({action.message})"
     return text
 
 

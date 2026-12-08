@@ -18,7 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from openjiuwen.harness.revert.effects import EffectCategory
+from openjiuwen.harness.revert.effects import EffectCategory, RevertCheck
 
 SCHEMA_VERSION = 1
 
@@ -57,6 +57,8 @@ class Change(BaseModel):
 class EffectOutcome(str, Enum):
     REVERTED = "reverted"
     FAILED = "failed"
+    PENDING = "pending"
+    """The revert was submitted, but its tool did not confirm it took effect; the effect may still be there."""
     KEPT = "kept"
     """Left as it is because someone changed it after the agent."""
     NOT_EMPTY = "not_empty"
@@ -111,6 +113,12 @@ class OperationRecord(BaseModel):
     revert_tool: str | None = None
     """Tool that reverses the call's effect outside the workspace: the shell for a model-given reverse command."""
     revert_args: dict[str, Any] | None = None
+    revert_check: RevertCheck | None = None
+    """How to tell from ``revert_tool``'s result whether the revert took effect."""
+    cwd: str | None = None
+    """For a shell or code call: the directory it ran in, absolute. Its reverse command runs there too.
+    ``None`` when that is unknown (an older record, or a ``workdir`` that was not a directory as given);
+    then, as when the directory is gone, the reverse command is not run."""
     generated_revert: list[str] = Field(default_factory=list)
     """Shell commands built from global package lists before and after the call."""
     generated_cannot: list[str] = Field(default_factory=list)
@@ -151,7 +159,7 @@ class OperationView(BaseModel):
     status: OpStatus
     revertible: bool
     reason: str = ""
-    """Why it cannot be reverted, when ``revertible`` is false."""
+    """Why it cannot be reverted, when ``revertible`` is false; when it is true, what of it stays after a revert."""
     interrupted: bool = False
     """It stopped before its outcome was recorded, so what it changed is unknown and it is not reverted.
     A call still running also has no outcome, but is not interrupted."""
