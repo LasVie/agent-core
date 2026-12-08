@@ -57,3 +57,30 @@ async def test_a_revert_command_the_permission_policy_denies_is_not_run(tmp_path
     [command] = [a for a in result.operations[0].actions if a.kind.value == "command"]
     assert command.outcome == EffectOutcome.FAILED and "permission policy" in command.message
     assert (ws / "cache").is_dir() and result.status == RevertStatus.PARTIAL
+
+
+def _refuse_rm(deep_agent, command):
+    return "the host keeps its caches" if deep_agent is not None and command.startswith("rm ") else None
+
+
+def _broken(deep_agent, command):
+    raise RuntimeError("policy store offline")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("check, reason", [
+    (_refuse_rm, "the host keeps its caches"),
+    (_broken, "the host's command check failed: RuntimeError: policy store offline"),
+])
+async def test_a_revert_command_the_hosts_check_refuses_is_not_run(tmp_path, runner, check, reason):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    um = manager(tmp_path, command_check=check)
+    with scripted(model(bash("mkdir -p cache", "c1", side_effect="reversible", reverse="rm -r cache"))):
+        await run(agent(ws, um), "make a cache", "s1")
+    (ws / "cache" / "mine.txt").write_text("kept")
+
+    _, result = await revert(um, [1])
+    [command] = [a for a in result.operations[0].actions if a.kind.value == "command"]
+    assert command.outcome == EffectOutcome.FAILED and command.message == reason
+    assert (ws / "cache").is_dir() and result.status == RevertStatus.PARTIAL

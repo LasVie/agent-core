@@ -36,7 +36,8 @@ def manager(tmp_path: Path, **kwargs) -> RevertManager:
     return RevertManager(storage_dir=tmp_path / "revert", **kwargs)
 
 
-def agent(ws: Path, revert: RevertManager, tools=(), rails=(), **options):
+def agent(ws: Path, revert: RevertManager | None, tools=(), rails=(), **options):
+    """A DeepAgent working in ``ws``; ``revert=None`` leaves the revert rails off, for ``attach``."""
     card = SysOperationCard(
         id=f"revert_{uuid.uuid4().hex[:8]}", mode=OperationMode.LOCAL,
         work_config=LocalWorkConfig(work_dir=str(ws), shell_allowlist=None),
@@ -45,7 +46,7 @@ def agent(ws: Path, revert: RevertManager, tools=(), rails=(), **options):
     return create_deep_agent(
         model=fake_model(), card=AgentCard(id=f"revert_{uuid.uuid4().hex[:8]}", name="RevertTest"),
         workspace=str(ws), sys_operation=Runner.resource_mgr.get_sys_operation(card.id),
-        rails=[SysOperationRail(), *revert.rails(), *rails], tools=list(tools),
+        rails=[SysOperationRail(), *(revert.rails() if revert else []), *rails], tools=list(tools),
         enable_task_loop=False, max_iterations=10, system_prompt="Follow the scripted model.", **options,
     )
 
