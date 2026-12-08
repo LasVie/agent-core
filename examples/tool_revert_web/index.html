@@ -90,8 +90,10 @@ let state = null, tab = "revert", busy = false;
 const selected = new Set();
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const ACTION = { stop:"停止进程", command:"执行命令", remove_env:"删除环境", restore_env:"恢复依赖", write:"写回", delete:"删除", external:"写回外部路径" };
-const OUTCOME = { reverted:"已完成", failed:"失败", kept:"保留（之后被改过）", cancelled:"已取消", skipped:"跳过（同一对象的撤销失败）" };
+const ACTION = { stop:"停止进程", command:"执行命令", remove_env:"删除环境", restore_env:"恢复依赖", write:"写回", delete:"删除", mode:"恢复权限", external:"写回外部路径" };
+const OUTCOME = { reverted:"已完成", failed:"失败", pending:"已提交、待确认", kept:"保留（之后被改过）", not_empty:"保留（目录非空）", cancelled:"已取消", skipped:"跳过（同一对象的撤销失败）" };
+const LATER = { changed:"改过", added:"新加", removed:"删过" };
+const later = (a) => Object.entries(a.overwrites || {}).map(([k, v]) => `${esc(k)}（${LATER[v] || v}）`).join("、");
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
@@ -186,14 +188,12 @@ function planBody(plan) {
   for (const op of plan.operations) {
     html += `<div class="plan-op"><h4>#${op.op_id} ${esc(op.tool_name)}：<code>${esc(op.args_summary)}</code>${op.pulled_in ? ' <span class="warn">（连带：它之后改了相同的东西）</span>' : ""}</h4>`;
     for (const a of op.actions) {
-      const changed = plan.changed_after.includes(a.target);
       if (a.kind === "command") {
         html += `<label><input type="checkbox" data-cmd="${a.action_id}" checked> ${ACTION[a.kind]} <code>${esc(a.target)}</code> <span class="muted">${esc(a.detail)}</span></label>`;
-      } else if (changed) {
-        html += `<label class="warn"><input type="checkbox" data-include="${esc(a.target)}"> ${ACTION[a.kind]} <code>${esc(a.target)}</code> —— 你之后改过它，勾上才会覆盖</label>`;
       } else {
         html += `<label>· ${ACTION[a.kind]} <code>${esc(a.target)}</code></label>`;
       }
+      if (later(a)) html += `<label class="warn">　有人为改动，撤销会覆盖或删除：${later(a)}</label>`;
     }
     for (const b of op.blockers) html += `<label class="err">✕ 撤不了：${esc(b)}</label>`;
     html += `</div>`;
@@ -203,7 +203,6 @@ function planBody(plan) {
 
 function choices() {
   return {
-    include_changed: [...document.querySelectorAll("[data-include]:checked")].map(b => b.dataset.include),
     cancelled_actions: [...document.querySelectorAll("[data-cmd]")].filter(b => !b.checked).map(b => b.dataset.cmd),
   };
 }

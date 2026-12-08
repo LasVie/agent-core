@@ -181,7 +181,7 @@ def routes(demo: Demo) -> list[web.RouteDef]:
         interactive = InteractiveInput()
         interactive.update(body["call_id"], {
             "approved": bool(body.get("approved")), "feedback": str(body.get("feedback") or ""),
-            "include_changed": body.get("include_changed") or [], "cancelled_actions": body.get("cancelled_actions") or [],
+            "cancelled_actions": body.get("cancelled_actions") or [],
         })
         async with demo.lock:
             return web.json_response(await demo.run(interactive))
@@ -198,8 +198,7 @@ def routes(demo: Demo) -> list[web.RouteDef]:
         body = await request.json()
         try:
             result = await demo.revert.apply_revert(RevertApproval(
-                plan_id=body["plan_id"], include_changed=body.get("include_changed") or [],
-                cancelled_actions=body.get("cancelled_actions") or [],
+                plan_id=body["plan_id"], cancelled_actions=body.get("cancelled_actions") or [],
             ))
         except Exception as exc:  # Shown to the person as is.
             return web.json_response({"error": str(exc), **await demo.state()}, status=400)

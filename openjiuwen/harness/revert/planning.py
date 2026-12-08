@@ -4,11 +4,12 @@
 
 Pure functions over operation records. An operation's *objects* are the keys of
 its changes. Two objects are the same when their kind and key match; a workspace
-or outside path is also the same as anything below it, and an environment is the
-same as each package in it. Reverting an operation takes along every later
-operation, not yet reverted, that changed one of its objects, and so on; all of
-them are reverted newest first. A revert is final: it cannot be reverted and is never
-taken along.
+or outside path is also the same as anything below it, an environment is the
+same as each package in it, and a workspace path is the same as an environment
+below it and its packages (deleting the directory deletes them). Reverting an
+operation takes along every later operation, not yet reverted, that changed one
+of its objects, and so on; all of them are reverted newest first. A revert is
+final: it cannot be reverted and is never taken along.
 """
 
 from __future__ import annotations
@@ -18,17 +19,24 @@ from typing import Callable
 from openjiuwen.harness.revert.dependencies import shown_version
 from openjiuwen.harness.revert.effects import EffectCategory
 from openjiuwen.harness.revert.manifest import Entry, EntryKind
-from openjiuwen.harness.revert.models import Change, ChangeKind, OperationRecord, OpStatus
+from openjiuwen.harness.revert.models import (
+    ActionKind,
+    Change,
+    ChangeKind,
+    LaterChange,
+    OperationRecord,
+    OpStatus,
+    PlannedOperation,
+    RevertAction,
+)
 from openjiuwen.harness.revert.reasons import (
     ACTS_OUTSIDE,
-    CREATED_UNREAD,
     ENV_DELETED,
     FINAL_REVERT,
     INTERRUPTED,
     NO_REVERT_COMMAND,
     NOT_BACKED_UP,
     NOT_STORED,
-    WROTE_UNREAD,
 )
 
 Obj = tuple[ChangeKind, str]
@@ -55,6 +63,9 @@ def related(left: Obj, right: Obj) -> bool:
     if kinds == {ChangeKind.ENVIRONMENT, ChangeKind.PACKAGE}:
         env, package = (left_key, right_key) if left_kind == ChangeKind.ENVIRONMENT else (right_key, left_key)
         return package.startswith(env + "::")
+    if ChangeKind.PATH in kinds and kinds <= {ChangeKind.PATH, ChangeKind.ENVIRONMENT, ChangeKind.PACKAGE}:
+        path, other = (left_key, right_key) if left_kind == ChangeKind.PATH else (right_key, left_key)
+        return _below(other.split("::", 1)[0], path)
     return False
 
 
@@ -108,12 +119,8 @@ def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda
             entry = Entry.from_list(change.before)
             if entry.kind == EntryKind.SKIPPED or (entry.kind == EntryKind.FILE and not has_object(entry.digest)):
                 reasons.append(NOT_STORED.format(path=change.key))
-    for backup in record.external_backups:
-        if backup.error is not None:
-            reasons.append(NOT_BACKED_UP.format(path=backup.path, error=backup.error))
-        elif backup.after_error is not None:
-            unread = CREATED_UNREAD if backup.before is None else WROTE_UNREAD
-            reasons.append(unread.format(path=backup.path, error=backup.after_error))
+    reasons.extend(NOT_BACKED_UP.format(path=backup.path, error=backup.error)
+                   for backup in record.external_backups if backup.error is not None)
     return reasons
 
 
@@ -199,8 +206,7 @@ def summary(record: OperationRecord) -> list[str]:
         lines.append("delete " + _names(deletes))
     lines.extend(f"restore the permissions of {change.key}: {mode_detail(change)}"
                  for change in paths if mode_detail(change))
-    lines.extend(f"put back {backup.path}" for backup in record.external_backups
-                 if backup.error is None and backup.after_error is None)
+    lines.extend(f"put back {backup.path}" for backup in record.external_backups if backup.error is None)
     return lines
 
 
@@ -217,3 +223,106 @@ def mode_detail(change: Change) -> str:
 def _names(paths: list[str], limit: int = 3) -> str:
     shown = ", ".join(paths[:limit])
     return shown if len(paths) <= limit else f"{shown} and {len(paths) - limit} more"
+
+
+def mark_later_changes(
+    plan: list[tuple[OperationRecord, PlannedOperation]],
+    entries: dict[str, Entry],
+    dependency_dirs: list[str],
+    envs: dict[str, dict[str, str]],
+    whole: set[str],
+) -> None:
+    """Fill each action's ``overwrites``: what someone changed after the agent that the action overwrites.
+
+    ``plan`` pairs each record with its planned operation, newest first. ``entries``,
+    ``dependency_dirs`` and ``envs`` (package lists) describe the workspace now;
+    ``whole`` names the environments that go back whole rather than package by package.
+    The newest operation on a path or environment left what it should hold now.
+    """
+    known: set[str] = set()  # Every path the plan's operations changed.
+    removed_dirs: dict[str, RevertAction] = {}  # Directories the agent left that the revert deletes whole.
+    for record, planned in plan:
+        actions = {a.target: a for a in planned.actions if a.kind in _PATH_ACTIONS}
+        for change in path_changes(record):
+            action = actions.get(change.key)
+            if action is None:
+                continue
+            after = Entry.from_list(change.after) if change.after is not None else None
+            if action.kind == ActionKind.DELETE and after is not None and after.kind == EntryKind.DIR:
+                removed_dirs.setdefault(change.key, action)
+            if change.key in known:
+                continue
+            known.add(change.key)
+            kind = _later(entries.get(change.key), after)
+            if kind is not None and not (kind == LaterChange.REMOVED and action.kind == ActionKind.DELETE):
+                action.overwrites[change.key] = kind  # A path already gone needs no deleting.
+    created_envs = _mark_envs(plan, envs, whole)
+    if not removed_dirs:
+        return
+    for path in sorted(entries.keys() | set(dependency_dirs)):
+        if path in known or path in created_envs:
+            continue
+        parent = path.rsplit("/", 1)[0] if "/" in path else ""
+        top = next((d for d in _ancestors(path) if d in removed_dirs), None)
+        if top is not None and (parent == top or parent in known):  # Only the top of what someone added.
+            removed_dirs[top].overwrites[path] = LaterChange.ADDED
+
+
+_PATH_ACTIONS = (ActionKind.WRITE, ActionKind.DELETE, ActionKind.MODE)
+
+
+def _later(now: Entry | None, after: Entry | None) -> LaterChange | None:
+    if now is None and after is None or now is not None and now.same_content(after):
+        return None
+    if now is None:
+        return LaterChange.REMOVED
+    return LaterChange.ADDED if after is None else LaterChange.CHANGED
+
+
+def _ancestors(path: str) -> list[str]:
+    """``a/b/c`` → ``a/b``, ``a``: nearest first."""
+    parts = path.split("/")
+    return ["/".join(parts[:n]) for n in range(len(parts) - 1, 0, -1)]
+
+
+def _mark_envs(
+    plan: list[tuple[OperationRecord, PlannedOperation]], envs: dict[str, dict[str, str]], whole: set[str],
+) -> set[str]:
+    """Mark later package changes on the environment actions; return the environments the plan deletes."""
+    touching: dict[str, list[tuple[OperationRecord, PlannedOperation]]] = {}
+    for record, planned in plan:
+        for env in record.packages_before:
+            touching.setdefault(env, []).append((record, planned))
+    created = set()
+    for env, pairs in touching.items():
+        oldest_record, oldest = pairs[-1]
+        action = _env_action(oldest, env)
+        removes = oldest_record.packages_before[env] is None
+        if removes:
+            created.add(env)
+        left = pairs[0][0].packages_after.get(env)
+        if left is None:  # Gone after the newest call, or an older record that did not list it.
+            continue
+        now = envs.get(env)
+        if now is None:
+            if not removes:
+                action.overwrites[env] = LaterChange.REMOVED
+            continue
+        by_name: dict[str, RevertAction] = {}
+        if removes or env in whole:
+            by_name = {name: action for name in left.keys() | now.keys()}
+        else:  # Each package goes back with the oldest call that changed it.
+            for record, planned in pairs:
+                by_name.update({name: _env_action(planned, env) for name in package_changes(record, env)})
+        for name, target in sorted(by_name.items()):
+            before, current = left.get(name), now.get(name)
+            if before != current:
+                kind = (LaterChange.ADDED if before is None else LaterChange.REMOVED if current is None
+                        else LaterChange.CHANGED)
+                target.overwrites[f"{env}::{name}"] = kind
+    return created
+
+
+def _env_action(planned: PlannedOperation, env: str) -> RevertAction:
+    return next(a for a in planned.actions
+                if a.target == env and a.kind in (ActionKind.REMOVE_ENV, ActionKind.RESTORE_ENV))

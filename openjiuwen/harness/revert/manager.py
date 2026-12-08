@@ -76,7 +76,7 @@ from openjiuwen.harness.revert.effects import (
     result_data,
     revert_outcome,
 )
-from openjiuwen.harness.revert.external import back_up_paths, changed_since, put_back, record_after, resolve_paths
+from openjiuwen.harness.revert.external import back_up_paths, later_change, put_back, record_after, resolve_paths
 from openjiuwen.harness.revert.lock import WorkspaceLock
 from openjiuwen.harness.revert.manifest import Entry, EntryKind, Manifest, ManifestRecord
 from openjiuwen.harness.revert.models import (
@@ -101,7 +101,7 @@ from openjiuwen.harness.revert.models import (
     RevertStatus,
 )
 from openjiuwen.harness.revert.objects import ObjectStore
-from openjiuwen.harness.revert.presentation import FROM_LISTS, MODEL_GIVEN, action_text
+from openjiuwen.harness.revert.presentation import FROM_LISTS, MODEL_GIVEN, action_text, later_text
 from openjiuwen.harness.revert.processes import process_start_time, stop_process_group
 from openjiuwen.harness.revert.reasons import IN_SANDBOX, LIST_UNREAD_AFTER, LIST_UNREAD_BEFORE
 from openjiuwen.harness.revert.rail import RevertRail
@@ -440,8 +440,7 @@ class RevertManager:
         if not selected:
             raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR, error_msg="no operation was chosen")
         ordered = planning.closure(records, set(selected))
-        current = await self._scan() if self._workspace is not None else None
-        operations, changed_after, newest = [], [], set()
+        operations = []
         for record in ordered:
             pulled_by, shared = None, []
             if record.op_id not in selected:  # Say why: the earliest operation in the plan it shares an object with.
@@ -459,26 +458,36 @@ class RevertManager:
                 actions=self._actions(record), blockers=self._blockers(session_id, record),
                 irreversible=planning.irreversible(record),
             ))
-            # The newest operation on a path decides whether someone changed it since.
-            for change in planning.path_changes(record):
-                if change.key in newest or current is None:
-                    continue
-                newest.add(change.key)
-                now = current.entries.get(change.key)
-                after = Entry.from_list(change.after) if change.after is not None else None
-                if not _same_entry(now, after):
-                    changed_after.append(change.key)
-            for backup in record.external_backups:
-                if backup.path not in newest:
-                    newest.add(backup.path)
-                    if await asyncio.to_thread(changed_since, backup):
-                        changed_after.append(backup.path)
+        await self._mark_later_changes(list(zip(ordered, operations)))
+        changed_after = {key for op in operations for action in op.actions for key in action.overwrites}
         plan = RevertPlan(
             plan_id=uuid.uuid4().hex, session_id=session_id, initiator=initiator, reason=reason, selected=selected,
             operations=operations, changed_after=sorted(changed_after),
         )
         plan.signature = _signature(plan)
         return plan
+
+    async def _mark_later_changes(self, plan: list[tuple[OperationRecord, PlannedOperation]]) -> None:
+        """Note on each action what someone changed after the agent that it overwrites; the revert still runs it."""
+        if self._workspace is not None:
+            current = await self._scan()
+            envs = await self._list_envs(current)
+            root = self._workspace.root
+            touched = {env for record, _ in plan for env in record.packages_before}
+            whole = {env for env in touched if not by_list(root / env)}  # As _actions decides.
+            planning.mark_later_changes(plan, current.entries, current.dependency_dirs,
+                                        {env: listed.packages for env, listed in envs.items()}, whole)
+        seen: set[str] = set()
+        for record, planned in plan:  # Newest first: the newest call on a path left what it should hold.
+            for backup in record.external_backups:
+                if backup.path in seen:
+                    continue
+                seen.add(backup.path)
+                action = next((a for a in planned.actions
+                               if a.kind == ActionKind.EXTERNAL and a.target == backup.path), None)
+                kind = await asyncio.to_thread(later_change, backup) if action is not None else None
+                if kind is not None:
+                    action.overwrites[backup.path] = kind
 
     def _actions(self, record: OperationRecord) -> list[RevertAction]:
         """What reverting one operation runs, in order: processes, commands, files, environments, outside paths."""
@@ -518,7 +527,7 @@ class RevertManager:
                 whole = "the whole environment, as before the call"
                 add(ActionKind.RESTORE_ENV, env, f"{whole}: {detail}" if detail else whole)
         for backup in record.external_backups:
-            if backup.error is None and backup.after_error is None:
+            if backup.error is None:
                 add(ActionKind.EXTERNAL, backup.path)
         return actions
 
@@ -574,15 +583,15 @@ class RevertManager:
                     for action in planned.actions:
                         action.outcome, action.message = EffectOutcome.SKIPPED, "a revert on the same object failed"
                     continue
-                await self._revert_operation(record, planned, plan, approval)
+                await self._revert_operation(record, planned, approval)
                 outcomes = [a.outcome for a in planned.actions]
                 if EffectOutcome.FAILED in outcomes:
                     failed_objects |= planning.objects(record)
                 elif EffectOutcome.CANCELLED not in outcomes and EffectOutcome.PENDING not in outcomes:
                     # A submitted but unconfirmed revert leaves it revertible: it can be tried again.
                     planned.reverted = True
-                    # What it could not undo stays: an effect outside the workspace, or a path left in place.
-                    planned.partial = bool(planned.blockers) or any(o in _LEFT for o in outcomes)
+                    # What it could not undo stays: an effect outside the workspace.
+                    planned.partial = bool(planned.blockers)
                     record.reverted_by, record.reverted_partly = revert_record.op_id, planned.partial
                     await store.put_op(record)
             revert_record = await self._observe_after(before, None, None)
@@ -601,7 +610,7 @@ class RevertManager:
         return result
 
     async def _revert_operation(
-        self, record: OperationRecord, planned: PlannedOperation, plan: RevertPlan, approval: RevertApproval,
+        self, record: OperationRecord, planned: PlannedOperation, approval: RevertApproval,
     ) -> None:
         wanted: dict[str, Entry | None] = {}
         writes: dict[str, RevertAction] = {}
@@ -616,9 +625,6 @@ class RevertManager:
             elif action.kind == ActionKind.COMMAND:
                 action.outcome, action.message = await self._run_command(record, action)
             elif action.kind in (ActionKind.WRITE, ActionKind.DELETE, ActionKind.MODE):
-                if action.target in plan.changed_after and action.target not in approval.include_changed:
-                    action.outcome, action.message = EffectOutcome.KEPT, "changed after the agent; kept as it is"
-                    continue
                 if action.kind == ActionKind.MODE:
                     modes[action.target] = action
                     continue
@@ -631,9 +637,6 @@ class RevertManager:
                 if path in report.failed or path in report.unrecoverable:
                     reason = "its earlier content was not stored" if path in report.unrecoverable else "write failed"
                     action.outcome, action.message = EffectOutcome.FAILED, reason
-                elif path in report.not_empty:
-                    action.outcome = EffectOutcome.NOT_EMPTY
-                    action.message = "the directory still holds things the call did not create"
                 else:
                     action.outcome = EffectOutcome.REVERTED
         for path, action in modes.items():  # Done only once the permissions read back as before.
@@ -654,13 +657,7 @@ class RevertManager:
                 )
             elif action.kind == ActionKind.EXTERNAL:
                 backup = next(b for b in record.external_backups if b.path == action.target)
-                forced = action.target in approval.include_changed
-                if action.target in plan.changed_after and not forced:
-                    action.outcome, action.message = EffectOutcome.KEPT, "changed after the agent; kept as it is"
-                    continue
-                outcome, message = await asyncio.to_thread(put_back, backup, self._outside_objects,
-                                                           check_after=not forced)
-                action.outcome, action.message = outcome, message
+                action.outcome, action.message = await asyncio.to_thread(put_back, backup, self._outside_objects)
 
     async def _restore_env(self, record: OperationRecord, env: str) -> str | None:
         """Put back the packages the call changed; an environment that cannot change by list goes back whole."""
@@ -775,8 +772,12 @@ class RevertManager:
                 objs = ", ".join(planned.shared)
                 status += (f"（连带：它在 #{planned.pulled_by} 之后也改了 {objs}）" if cn
                            else f" (taken along: it changed {objs} after #{planned.pulled_by})")
-            items = [action_text(a, cn) for a in planned.actions if a.outcome == EffectOutcome.REVERTED]
-            items += [_kept_text(a, cn) for a in planned.actions if a.outcome in _LEFT]
+            done = [a for a in planned.actions if a.outcome == EffectOutcome.REVERTED]
+            items = [action_text(a, cn) for a in done]
+            overwritten = {key: kind for a in done for key, kind in a.overwrites.items()}
+            if overwritten:
+                items.append(("覆盖或删除了之后的人为改动：" if cn
+                              else "overwrote or deleted later changes by someone else: ") + later_text(overwritten, cn))
             items += [(f"已提交、尚未确认：{action_text(a, cn, done=False)}（{a.message}）；它的效果可能还在" if cn
                        else f"submitted, not confirmed: {action_text(a, cn, done=False)} ({a.message}); "
                             "its effect may still be there")
@@ -784,7 +785,7 @@ class RevertManager:
             items += [(f"没有完成：{action_text(a, cn, done=False)}（{a.message or a.outcome.value}）" if cn
                        else f"not done: {action_text(a, cn, done=False)} ({a.message or a.outcome.value})")
                       for a in planned.actions
-                      if a.outcome not in (EffectOutcome.REVERTED, EffectOutcome.PENDING, None, *_LEFT)]
+                      if a.outcome not in (EffectOutcome.REVERTED, EffectOutcome.PENDING, None)]
             if planned.blockers:
                 reasons = "；".join(planned.blockers) if cn else "; ".join(planned.blockers)
                 if planned.irreversible:
@@ -801,12 +802,12 @@ class RevertManager:
         if cn:
             who = "用户撤销了下列操作" if plan.initiator == Initiator.HUMAN else "已按你的请求撤销下列操作"
             head = (f"[撤销] {who}。写明“已…”的改动已经撤掉，之后不要再依赖它们；"
-                    "写明“已保留”“仍然有效”“尚未确认”的部分还在或可能还在：\n")
+                    "写明“仍然有效”“尚未确认”“没有完成”的部分还在或可能还在：\n")
             overall = "全部完成" if completed else "部分完成（有撤销已提交、尚未确认）" if pending else "部分完成"
             return head + "\n".join(lines) + f"\n整体结果：{overall}。"
         who = "The user reverted these operations" if plan.initiator == Initiator.HUMAN else "Reverted as you asked"
         head = (f"[Revert] {who}. What is marked done no longer exists; do not rely on it. "
-                "What is marked kept or still in effect is still there, and what is not confirmed may be:\n")
+                "What is marked still in effect or not done is still there, and what is not confirmed may be:\n")
         overall = "completed" if completed else "partly done (a revert was submitted, not confirmed)" if pending \
             else "partly done"
         return head + "\n".join(lines) + f"\nOverall: {overall}."
@@ -988,6 +989,7 @@ class RevertManager:
                                           before="present" if old_env else None, after="present" if new_env else None))
                     if old_env is None:
                         packages_before[env] = None
+                        record.packages_after[env] = dict(new_env.packages)
                     continue
                 if old_env.fingerprint == new_env.fingerprint and old_env.packages == new_env.packages:
                     continue
@@ -997,7 +999,7 @@ class RevertManager:
                         changes.append(Change(kind=ChangeKind.PACKAGE, key=f"{env}::{name}",
                                               before=old_list.get(name), after=new_list.get(name)))
                 if old_list != new_list:
-                    packages_before[env] = old_list
+                    packages_before[env], record.packages_after[env] = old_list, dict(new_list)
             record.packages_before = packages_before
         record.generated_revert, record.generated_cannot = [], []
         for manager, old_global in before.global_before.items():
@@ -1021,7 +1023,8 @@ class RevertManager:
             for backup in record.external_backups:
                 if backup.error is None and (backup.after_error is not None or backup.before != backup.after):
                     changes.append(Change(kind=ChangeKind.EXTERNAL, key=backup.path))
-            # Kept: what changed, and what could not be read before or after the call (then it is not put back).
+            # Kept: what changed, what could not be backed up (it is not put back), and what could not be
+            # read after the call (it is put back; a later change to it cannot be named).
             record.external_backups = [b for b in record.external_backups
                                        if b.error is not None or b.after_error is not None or b.before != b.after]
         record.changes = changes
@@ -1173,16 +1176,11 @@ def _call_cwd(args: dict) -> Path | None:
     return (base / Path(workdir).expanduser()).resolve()
 
 
-def _same_entry(left: Entry | None, right: Entry | None) -> bool:
-    if left is None or right is None:
-        return left is None and right is None
-    return left.same_content(right)
-
-
 def _signature(plan: RevertPlan) -> str:
     """What the plan does, without ids that change each time it is built."""
-    shape = [(op.op_id, [(a.kind.value, a.target) for a in op.actions]) for op in plan.operations]
-    return hashlib.sha256(json.dumps([shape, plan.changed_after]).encode()).hexdigest()
+    shape = [(op.op_id, [(a.kind.value, a.target, sorted(a.overwrites.items())) for a in op.actions])
+             for op in plan.operations]
+    return hashlib.sha256(json.dumps(shape).encode()).hexdigest()
 
 
 def _query_text(query: Any, limit: int = 200) -> str:
@@ -1195,16 +1193,3 @@ def _note_ids(message: Any) -> list[str]:
     metadata = getattr(message, "metadata", None)
     ids = metadata.get(REVERT_NOTE_IDS_METADATA) if isinstance(metadata, dict) else None
     return [str(note_id) for note_id in ids] if isinstance(ids, list) else []
-
-
-_LEFT = (EffectOutcome.KEPT, EffectOutcome.NOT_EMPTY)
-"""Outcomes that leave the path as it is: the operation is then only partly reverted."""
-
-
-def _kept_text(action: RevertAction, cn: bool) -> str:
-    """A path the revert left as it is, and why."""
-    if action.outcome == EffectOutcome.NOT_EMPTY:
-        return (f"已保留 {action.target}（目录非空：里面还有不是这次调用创建的东西）" if cn
-                else f"kept {action.target} (the directory is not empty: it holds things the call did not create)")
-    return (f"已保留 {action.target}（之后被改过，按确认时的选择保留）" if cn
-            else f"kept {action.target} (changed after the agent; left as chosen in the confirmation)")

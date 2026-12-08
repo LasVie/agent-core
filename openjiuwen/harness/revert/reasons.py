@@ -32,10 +32,6 @@ CRON_UNKNOWN = "it ran the unknown cron action {action}"
 ENV_DELETED = "the environment {env} was deleted; recreate it by hand"
 NOT_STORED = "the earlier content of {path} was not stored"
 NOT_BACKED_UP = "{path} was not backed up: {error}"
-CREATED_UNREAD = ("the call created {path}, but its state after the call could not be recorded ({error}), "
-                  "so it cannot be checked or put back safely; it is left as it is")
-WROTE_UNREAD = ("the call wrote {path}, but its state after the call could not be recorded ({error}), "
-                "so it cannot be checked or put back safely; it is left as it is")
 LIST_UNREAD_BEFORE = ("the {manager} global package list could not be read before the call, so what the call "
                       "installed, removed or changed with {manager} is unknown and is not reverted")
 LIST_UNREAD_AFTER = ("the {manager} global package list could not be read after the call, so what the call "
@@ -66,8 +62,6 @@ _ZH = {
     ENV_DELETED: "环境 {env} 已被删除，需要手动重建",
     NOT_STORED: "未备份 {path} 的原内容",
     NOT_BACKED_UP: "未备份 {path}（{error}）",
-    CREATED_UNREAD: "已创建 {path}，调用后状态采集失败（{error}），保留原状",
-    WROTE_UNREAD: "已写入 {path}，调用后状态采集失败（{error}），保留原状",
     LIST_UNREAD_BEFORE: "调用前无法读取 {manager} 的全局包清单，相关包变动无法撤销",
     LIST_UNREAD_AFTER: "调用后无法读取 {manager} 的全局包清单，相关包变动无法撤销",
     TOO_LARGE: "超过 {size} 字节",

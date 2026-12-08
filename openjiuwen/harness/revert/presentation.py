@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import re
 
-from openjiuwen.harness.revert.models import ActionKind, RevertAction
+from openjiuwen.harness.revert.models import ActionKind, LaterChange, RevertAction
 
 MODEL_GIVEN = "given by the model"
 FROM_LISTS = "built from the package lists"
@@ -38,6 +38,20 @@ def action_text(action: RevertAction, cn: bool, *, done: bool = True) -> str:
     if action.kind == ActionKind.COMMAND and done and action.message:  # What confirmed it, e.g. status = deleted.
         return f"{text}（{action.message}）" if cn else f"{text} ({action.message})"
     return text
+
+
+_LATER = {
+    LaterChange.CHANGED: ("改过", "changed"),
+    LaterChange.ADDED: ("新加", "added"),
+    LaterChange.REMOVED: ("删过", "removed"),
+}
+
+
+def later_text(changes: dict[str, LaterChange], cn: bool) -> str:
+    """Someone's later changes, sorted, such as ``out/notes.md（新加）、out/report.md（改过）``."""
+    if cn:
+        return "、".join(f"{key}（{_LATER[kind][0]}）" for key, kind in sorted(changes.items()))
+    return ", ".join(f"{key} ({_LATER[kind][1]})" for key, kind in sorted(changes.items()))
 
 
 def plan_action(action: RevertAction, cn: bool) -> str:

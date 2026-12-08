@@ -6,14 +6,14 @@ The model lists in ``external_paths`` the outside paths a call writes. Before th
 call each path is backed up: file content goes to the object store and the list
 of entries to the call's operation record; a path that does not exist is recorded
 as absent. Right after the call the path is recorded again, by content only; when
-that fails (too large, unreadable) the reason is kept and the path is not put back,
-since nobody could tell whether it still holds what the call left.
+that fails (too large, unreadable) the reason is kept, and nobody can tell later
+whether someone changed the path since; it is still put back.
 
 Reverting the call puts a path back as it was before the call, or deletes it when it
-was absent. If the path no longer holds what the call left, someone changed it
-since; the confirmation shows that and the path is only overwritten when the person
-asks. A path that is too large or unreadable is not backed up and cannot be put
-back. Everything here is synchronous; callers run it in a worker thread.
+was absent, whatever it holds by then. If it no longer holds what the call left,
+someone changed it since; the confirmation names that change, which the revert
+overwrites. A path that is too large or unreadable is not backed up and cannot be
+put back. Everything here is synchronous; callers run it in a worker thread.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import stat
 from pathlib import Path
 
 from openjiuwen.harness.revert.manifest import Entry, EntryKind, Manifest
-from openjiuwen.harness.revert.models import EffectOutcome, PathBackup
+from openjiuwen.harness.revert.models import EffectOutcome, LaterChange, PathBackup
 from openjiuwen.harness.revert.objects import ObjectStore, hash_file
 from openjiuwen.harness.revert.reasons import HOLDS_WORKSPACE, IN_STORAGE, TOO_LARGE, TOO_MANY, UNREADABLE
 from openjiuwen.harness.revert.workspace import WorkspaceSnapshot, changed_paths
@@ -139,24 +139,26 @@ def record_after(backup: PathBackup, size_cap: int | None) -> PathBackup:
     if backup.error is not None:
         return backup
     entries, error = capture(Path(backup.path), None, size_cap)
-    if error is not None:  # Kept with the reason: the call did write the path, it only could not be read back.
+    if error is not None:  # Kept with the reason: a later change to it cannot be told then.
         return backup.model_copy(update={"after_error": error})
     return backup.model_copy(update={"after": _lists(entries), "after_taken": True})
 
 
-def changed_since(backup: PathBackup) -> bool:
-    """True when the path no longer holds what the call left, so someone changed it afterwards."""
+def later_change(backup: PathBackup) -> LaterChange | None:
+    """How someone changed the path after the call, when putting it back overwrites that; else ``None``."""
     if backup.error is not None or not backup.after_taken:
-        return False
+        return None
     current, error = capture(Path(backup.path), None, None, max_entries=None)
-    return error is None and not _same(current, _entries(backup.after))
+    after = _entries(backup.after)
+    if error is not None or _same(current, after):
+        return None
+    if current is None:  # Gone: putting it back overwrites that only when it was there before the call.
+        return LaterChange.REMOVED if backup.before is not None else None
+    return LaterChange.ADDED if after is None else LaterChange.CHANGED
 
 
-def put_back(backup: PathBackup, objects: ObjectStore, *, check_after: bool) -> tuple[EffectOutcome, str]:
-    """Make ``backup.path`` hold what it held before the call; return the outcome and why.
-
-    With ``check_after``, a path that no longer holds what the call left is kept.
-    """
+def put_back(backup: PathBackup, objects: ObjectStore) -> tuple[EffectOutcome, str]:
+    """Make ``backup.path`` hold what it held before the call, whatever it holds now; return the outcome and why."""
     path = Path(backup.path)
     before = _entries(backup.before)
     current, error = capture(path, None, None, max_entries=None)
@@ -164,8 +166,6 @@ def put_back(backup: PathBackup, objects: ObjectStore, *, check_after: bool) -> 
         return EffectOutcome.FAILED, error
     if _same(current, before):
         return EffectOutcome.REVERTED, ""
-    if check_after and not _same(current, _entries(backup.after)):
-        return EffectOutcome.KEPT, "it changed again after the agent's call, so it was left as it is"
     wanted = {rel: entry for rel, (_now, entry) in
               changed_paths(Manifest(entries=current or {}), Manifest(entries=before or {})).items()}
     report = WorkspaceSnapshot(path.parent, objects).apply(wanted)

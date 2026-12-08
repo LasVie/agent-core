@@ -60,13 +60,23 @@ class EffectOutcome(str, Enum):
     PENDING = "pending"
     """The revert was submitted, but its tool did not confirm it took effect; the effect may still be there."""
     KEPT = "kept"
-    """Left as it is because someone changed it after the agent."""
+    """Older results only: left as it was because someone changed it after the agent. No longer produced."""
     NOT_EMPTY = "not_empty"
-    """A directory the call created, left in place because something the call did not create is still in it."""
+    """Older results only: a created directory left because something else was in it. No longer produced."""
     CANCELLED = "cancelled"
     """The person unchecked it in the confirmation."""
     SKIPPED = "skipped"
     """Not tried, because a revert on the same object failed first."""
+
+
+class LaterChange(str, Enum):
+    """How someone changed a path or package after the agent's call left it."""
+
+    CHANGED = "changed"
+    ADDED = "added"
+    """It was not there after the call: someone created or installed it."""
+    REMOVED = "removed"
+    """Someone deleted or uninstalled it."""
 
 
 class PathBackup(BaseModel):
@@ -84,7 +94,7 @@ class PathBackup(BaseModel):
     after: dict[str, list] | None = None
     after_taken: bool = False
     after_error: str | None = None
-    """Why what the call left at the path could not be recorded; the path is then neither checked nor put back."""
+    """Why what the call left at the path could not be recorded; a later change to it is then not named."""
 
 
 class Initiator(str, Enum):
@@ -124,6 +134,9 @@ class OperationRecord(BaseModel):
     generated_cannot: list[str] = Field(default_factory=list)
     packages_before: dict[str, dict[str, str] | None] = Field(default_factory=dict)
     """Full package list before the call of each environment the call changed; ``None``: it did not exist."""
+    packages_after: dict[str, dict[str, str]] = Field(default_factory=dict)
+    """Full package list after the call of each environment in ``packages_before`` that is still there.
+    A later change by someone else shows against it; older records lack it."""
     external_backups: list[PathBackup] = Field(default_factory=list)
     pid: int | None = None
     pid_started: str | None = None
@@ -134,7 +147,7 @@ class OperationRecord(BaseModel):
     reverted_by: int | None = None
     """The revert operation that reverted this one."""
     reverted_partly: bool = False
-    """Its revert left part of it in place: an effect that cannot be reverted, or a path kept."""
+    """Its revert left part of it in place: an effect that cannot be reverted."""
     created_at: float = Field(default_factory=time.time)
     completed_at: float | None = None
 
@@ -202,6 +215,9 @@ class RevertAction(BaseModel):
     target: str
     """The path, environment, command or pid acted on."""
     detail: str = ""
+    overwrites: dict[str, LaterChange] = Field(default_factory=dict)
+    """What someone changed after the agent that this action overwrites or deletes: a path, an
+    environment, or ``<env>::<package>``. Shown to the person; it does not stop the action."""
     outcome: EffectOutcome | None = None
     message: str = ""
 
@@ -225,7 +241,7 @@ class PlannedOperation(BaseModel):
     reverted: bool = False
     """Its revert ran: no action failed or was cancelled, and the operation is marked reverted."""
     partial: bool = False
-    """Reverted, but part of it is still in place: a blocker, or an action that kept its path."""
+    """Reverted, but part of it is still in place: an effect outside the workspace that cannot be reverted."""
 
 
 class RevertStatus(str, Enum):
@@ -248,7 +264,7 @@ class RevertPlan(BaseModel):
     operations: list[PlannedOperation] = Field(default_factory=list)
     """Newest first, the order they are reverted in."""
     changed_after: list[str] = Field(default_factory=list)
-    """Paths someone changed after the agent; left as they are unless the approval includes them."""
+    """Every key in the actions' ``overwrites``, sorted: what of someone's later changes the revert overwrites."""
     status: RevertStatus = RevertStatus.PLANNED
     signature: str = ""
     """Digest of what the plan would do; the plan is recomputed and compared before it runs."""
@@ -262,10 +278,8 @@ class RevertApproval(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     plan_id: str
-    include_changed: list[str] = Field(default_factory=list)
-    """Paths in ``changed_after`` to overwrite anyway."""
     cancelled_actions: list[str] = Field(default_factory=list)
-    """Action ids not to run."""
+    """Action ids not to run, such as a reverse command the person does not want run."""
 
 
 class RevertResult(BaseModel):

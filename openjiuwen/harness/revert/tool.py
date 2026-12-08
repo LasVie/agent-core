@@ -23,7 +23,7 @@ from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmInterruptRail
 from openjiuwen.harness.rails.interrupt.interrupt_base import InterruptDecision
 from openjiuwen.harness.revert.effects import parse_args
 from openjiuwen.harness.revert.models import Initiator, RoundView, RevertApproval, RevertPlan
-from openjiuwen.harness.revert.presentation import plan_action
+from openjiuwen.harness.revert.presentation import later_text, plan_action
 from openjiuwen.harness.revert.reasons import reason_text
 
 if TYPE_CHECKING:
@@ -100,9 +100,11 @@ def render_plan(plan: RevertPlan, language: str = "en") -> str:
         lines.extend(f"  - {plan_action(action, cn)}" for action in op.actions)
         prefix = "  ! 无法撤销：" if cn else "  ! cannot revert: "
         lines.extend(prefix + reason_text(reason, cn) for reason in op.blockers)
-    if plan.changed_after:
-        prefix = "保留之后被改过的路径：" if cn else "Changed by someone after the agent, kept as they are: "
-        lines.extend(["", prefix + ", ".join(plan.changed_after)])
+    later = {key: kind for op in plan.operations for action in op.actions for key, kind in action.overwrites.items()}
+    if later:
+        prefix = ("撤销会覆盖或删除之后的人为改动：" if cn
+                  else "This revert overwrites or deletes later changes by someone else: ")
+        lines.extend(["", prefix + later_text(later, cn)])
     return "\n".join(lines)
 
 
@@ -149,7 +151,6 @@ class RevertOperationsTool(Tool):
             return {"success": False, "error": self._texts["missing"]}
         approval = RevertApproval(
             plan_id=plan_id,
-            include_changed=[str(p) for p in inputs.get("_include_changed") or []],
             cancelled_actions=[str(a) for a in inputs.get("_cancelled_actions") or []],
         )
         result = await self._manager.apply_revert(approval)
@@ -163,7 +164,7 @@ class RevertConfirmRail(ConfirmInterruptRail):
     """Pauses every ``revert_operations`` call with its plan until a person answers.
 
     The answer is a :class:`ConfirmPayload`; a dict answer may also carry
-    ``include_changed`` and ``cancelled_actions`` as in :class:`RevertApproval`.
+    ``cancelled_actions`` as in :class:`RevertApproval`.
     Auto-confirmation does not apply.
     """
 
@@ -210,6 +211,5 @@ class RevertConfirmRail(ConfirmInterruptRail):
             await self._manager.decline_revert(plan_id)
             return self.reject(tool_result=f"The user declined the revert. {payload.get('feedback') or ''}".strip())
         args = parse_args(getattr(tool_call, "arguments", None))
-        args.update({PLAN_ARG: plan_id, "_include_changed": payload.get("include_changed") or [],
-                     "_cancelled_actions": payload.get("cancelled_actions") or []})
+        args.update({PLAN_ARG: plan_id, "_cancelled_actions": payload.get("cancelled_actions") or []})
         return self.approve(new_args=json.dumps(args))

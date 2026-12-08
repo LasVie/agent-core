@@ -4,8 +4,9 @@
 
 A tool call's file changes are the difference between the scan before it and the
 scan after it. Reverting the call writes each changed path back to its entry in the
-scan before, or deletes it when it did not exist then; a directory that only got other
-permissions gets its old permissions back.
+scan before, or deletes it when it did not exist then: a directory with all that is in
+it by then, except kept directories; a directory that only got other permissions gets
+its old permissions back.
 
 Three kinds of directory stay out of the scans:
 
@@ -58,8 +59,6 @@ class ApplyReport:
     deleted: list[str] = field(default_factory=list)
     unrecoverable: list[str] = field(default_factory=list)
     """Paths whose earlier content was never stored (over the size cap or unreadable)."""
-    not_empty: list[str] = field(default_factory=list)
-    """Directories to delete that were left, because something not being deleted is still in them."""
     failed: list[str] = field(default_factory=list)
 
 
@@ -175,8 +174,8 @@ class WorkspaceSnapshot:
         """Make each path hold its wanted entry; ``None`` deletes the path.
 
         Deletions run deepest first, then directories are created shallowest first,
-        then files and links are written. A directory is only removed when empty, so
-        a dependency directory inside it survives.
+        then files and links are written. A directory is deleted with everything in it,
+        scanned or not, except a kept directory and the directories that lead to it.
         """
         report = ApplyReport()
         for path, entry in sorted(wanted.items(), key=lambda item: _depth(item[0]), reverse=True):
@@ -240,13 +239,24 @@ class WorkspaceSnapshot:
         full = self.root / path
         try:
             if full.is_dir() and not full.is_symlink():
-                full.rmdir()  # Only when empty; its files were removed first, dependencies stay.
+                self._remove_tree(path)
             else:
                 full.unlink(missing_ok=True)
             report.deleted.append(path)
         except OSError:
-            if full.is_dir() and any(full.iterdir()):
-                report.not_empty.append(path)  # Something the call did not create still lives there.
-                return
             logger.warning("revert: failed to remove %s", path, exc_info=True)
             report.failed.append(path)
+
+    def _remove_tree(self, path: str) -> None:
+        """Delete the directory at ``path`` and what is in it, but no kept directory."""
+        if path in self._kept_dirs:
+            return
+        if not any(kept.startswith(path + "/") for kept in self._kept_dirs):
+            shutil.rmtree(self.root / path)
+            return
+        for child in (self.root / path).iterdir():
+            rel = f"{path}/{child.name}"
+            if child.is_dir() and not child.is_symlink():
+                self._remove_tree(rel)
+            else:
+                child.unlink()
