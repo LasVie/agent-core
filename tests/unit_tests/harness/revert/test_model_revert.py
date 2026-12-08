@@ -8,7 +8,8 @@ import json
 import pytest
 
 from openjiuwen.core.foundation.tool import Tool, ToolCard, ToolExposure
-from openjiuwen.harness.revert.tool import LIST_TOOL, REVERT_TOOL
+from openjiuwen.harness.revert.models import ActionKind, PlannedOperation, RevertAction, RevertPlan
+from openjiuwen.harness.revert.tool import LIST_TOOL, REVERT_TOOL, render_plan
 from tests.unit_tests.fixtures.deep_agent_interrupts import APPROVE, by_call_id, pending, run, scripted, tool_results_seen
 from tests.unit_tests.fixtures.mock_llm import create_tool_call_response
 from tests.unit_tests.harness.revert.support import agent, bash, manager, model, ops, runner  # noqa: F401
@@ -113,3 +114,33 @@ async def test_the_revert_tools_stay_visible_when_tools_load_progressively(tmp_p
     exposure = {name: deep.ability_manager.get(name).exposure for name in ("other_tool", LIST_TOOL, REVERT_TOOL)}
     assert exposure == {"other_tool": ToolExposure.DEFERRED, LIST_TOOL: ToolExposure.DIRECT,
                         REVERT_TOOL: ToolExposure.DIRECT}, "the model can ask for a revert without tool_search"
+
+
+@pytest.mark.asyncio
+async def test_only_the_dispatched_tool_is_recorded(tmp_path, runner):
+    um = manager(tmp_path)
+    deep = agent(_workspace(tmp_path), um, tools=[_OtherTool()], progressive_tool_enabled=True)
+    lookup = create_tool_call_response("tool_search", '{"query":"other_tool"}', tool_call_id="lookup")
+    call = create_tool_call_response("tool_call", '{"name":"other_tool","args":{}}', tool_call_id="dispatch")
+    with scripted(model(lookup, call)):
+        await run(deep, "use the deferred tool", "s1")
+    assert [op.tool_name for op in (await ops(um)).values()] == ["other_tool"]
+
+
+@pytest.mark.parametrize(("tool_name", "arguments"), [
+    ("cron_delete_job", {"job_id": "inventory-control"}),
+    ("cron", {"action": "remove", "jobId": "inventory-control"}),
+])
+def test_model_confirmation_names_the_job_and_uses_the_selected_language(tool_name, arguments):
+    action = RevertAction(action_id="2:1", op_id=2, kind=ActionKind.COMMAND, target=tool_name,
+                          detail=json.dumps(arguments))
+    operation = PlannedOperation(op_id=2, round=1, tool_name="cron", args_summary="inventory",
+                                 actions=[action], blockers=["no side_effect was declared"])
+    plan = RevertPlan(plan_id="p", session_id="s", selected=[2], operations=[operation],
+                      reason="盘点", changed_after=["库存.csv"])
+    cn = render_plan(plan, "cn")
+    en = render_plan(plan, "en")
+    assert "模型申请撤销：盘点" in cn and "删除定时任务 inventory-control" in cn
+    assert "无法撤销：工具未声明外部效果" in cn and "保留之后被改过的路径：库存.csv" in cn
+    assert "Revert requested by the model: 盘点" in en and "Delete scheduled job inventory-control" in en
+    assert "cannot revert: no side_effect was declared" in en and "库存.csv" in en
