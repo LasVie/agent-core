@@ -19,13 +19,19 @@ from openjiuwen.harness.revert.dependencies import shown_version
 from openjiuwen.harness.revert.effects import EffectCategory
 from openjiuwen.harness.revert.manifest import Entry, EntryKind
 from openjiuwen.harness.revert.models import Change, ChangeKind, OperationRecord, OpStatus
+from openjiuwen.harness.revert.reasons import (
+    ACTS_OUTSIDE,
+    CREATED_UNREAD,
+    ENV_DELETED,
+    FINAL_REVERT,
+    INTERRUPTED,
+    NO_REVERT_COMMAND,
+    NOT_BACKED_UP,
+    NOT_STORED,
+    WROTE_UNREAD,
+)
 
 Obj = tuple[ChangeKind, str]
-
-FINAL_REVERT = "it is a revert; a revert cannot be reverted"
-INTERRUPTED = (
-    "it was interrupted before its outcome was recorded; what it changed is unknown, so it cannot be reverted safely"
-)
 
 
 def objects(record: OperationRecord) -> set[Obj]:
@@ -91,24 +97,23 @@ def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda
     if record.status == OpStatus.INTENDED:
         reasons.append(INTERRUPTED)
     if record.category == EffectCategory.IRREVERSIBLE:
-        reasons.append(record.detail or "it acts outside the workspace in a way that cannot be reverted")
+        reasons.append(record.detail or ACTS_OUTSIDE)
     elif record.category == EffectCategory.REVERSIBLE and not record.revert_args:
-        reasons.append("no revert command was given for its effect outside the workspace")
+        reasons.append(NO_REVERT_COMMAND)
     reasons.extend(record.generated_cannot)
     for change in record.changes:
         if change.kind == ChangeKind.ENVIRONMENT and change.before is not None and change.after is None:
-            reasons.append(f"the environment {change.key} was deleted; recreate it by hand")
+            reasons.append(ENV_DELETED.format(env=change.key))
         elif change.kind == ChangeKind.PATH and change.before is not None:
             entry = Entry.from_list(change.before)
             if entry.kind == EntryKind.SKIPPED or (entry.kind == EntryKind.FILE and not has_object(entry.digest)):
-                reasons.append(f"the earlier content of {change.key} was not stored")
+                reasons.append(NOT_STORED.format(path=change.key))
     for backup in record.external_backups:
         if backup.error is not None:
-            reasons.append(f"{backup.path} was not backed up: {backup.error}")
+            reasons.append(NOT_BACKED_UP.format(path=backup.path, error=backup.error))
         elif backup.after_error is not None:
-            done = "created" if backup.before is None else "wrote"
-            reasons.append(f"the call {done} {backup.path}, but its state after the call could not be recorded "
-                           f"({backup.after_error}), so it cannot be checked or put back safely; it is left as it is")
+            unread = CREATED_UNREAD if backup.before is None else WROTE_UNREAD
+            reasons.append(unread.format(path=backup.path, error=backup.after_error))
     return reasons
 
 

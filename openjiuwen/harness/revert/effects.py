@@ -33,6 +33,19 @@ from pydantic import BaseModel, Field, model_validator
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.foundation.tool.mcp.base import McpToolCard
 from openjiuwen.core.common.exception.errors import build_error
+from openjiuwen.harness.revert.reasons import (
+    CRON_REMOVED,
+    CRON_RUN,
+    CRON_UNKNOWN,
+    CRON_UPDATED,
+    CRON_WAKE,
+    DECLARED_NONE,
+    GIT_PUSH,
+    MCP_NOT_READ_ONLY,
+    NO_SIDE_EFFECT,
+    OUTWARD_COMMAND,
+    WRITING_REQUEST,
+)
 
 
 class EffectCategory(str, Enum):
@@ -111,6 +124,12 @@ UNTRACKED_TOOLS = frozenset({*_READS, *_PLANS, *_MEMORY_WRITES, *_REVERT_TOOLS})
 """Tools whose calls are not scanned or listed: they read, plan in the session state, write memory,
 which is kept on purpose and whose directories stay out of the scans, or revert, which records itself."""
 
+DISPATCH_TOOLS = frozenset({"tool_call"})
+"""Tools that only run another tool, which goes through the tool rails itself and is recorded there.
+
+They record nothing, but stay tracked: ``prepare_agent`` then runs them one at a time, so the scans
+around the tool they run do not see another call's changes."""
+
 CRON_DELETED = RevertCheck(field="status", done=["deleted"], pending=["pending"])
 """The cron delete receipt: ``deleted`` once the host confirmed it, ``pending`` while only submitted."""
 
@@ -172,17 +191,17 @@ _CRON_ACTIONS: dict[str, CallDeclaration] = {
         category=EffectCategory.REVERSIBLE, revert_tool=CRON_TOOL, revert_args={"jobId": "result.id"},
         revert_constants={"action": "remove"}, revert_check=CRON_DELETED,
     )),
-    "update": CallDeclaration(IRREVERSIBLE, "it changed a cron job whose earlier settings were not recorded"),
-    "remove": CallDeclaration(IRREVERSIBLE, "it deleted a cron job, which cannot be brought back"),
-    "run": CallDeclaration(IRREVERSIBLE, "it started a run of a cron job, which cannot be taken back"),
-    "wake": CallDeclaration(IRREVERSIBLE, "it sent a message into the session, which cannot be taken back"),
+    "update": CallDeclaration(IRREVERSIBLE, CRON_UPDATED),
+    "remove": CallDeclaration(IRREVERSIBLE, CRON_REMOVED),
+    "run": CallDeclaration(IRREVERSIBLE, CRON_RUN),
+    "wake": CallDeclaration(IRREVERSIBLE, CRON_WAKE),
 }
 """Each action of the unified cron tool, as the legacy ``cron_*`` tools that do the same are declared."""
 
 
 def _cron_call(args: dict[str, Any]) -> CallDeclaration:
     action = str(args.get("action") or "").strip().lower()
-    return _CRON_ACTIONS.get(action) or CallDeclaration(IRREVERSIBLE, f"it ran the unknown cron action {action!r}")
+    return _CRON_ACTIONS.get(action) or CallDeclaration(IRREVERSIBLE, CRON_UNKNOWN.format(action=repr(action)))
 
 
 def simple_commands(command: str) -> list[list[str]]:
@@ -222,14 +241,14 @@ def outward_reason(command: str, outward: frozenset[str] = DEFAULT_OUTWARD_COMMA
     for argv in simple_commands(command):
         program, args = split_program(argv)
         if program in outward:
-            return f"`{program}` acts outside the workspace"
+            return OUTWARD_COMMAND.format(program=program)
         if program == "git" and "push" in args:
-            return "`git push` publishes commits"
+            return GIT_PUSH
         if program in ("curl", "wget"):
             methods = {args[i + 1].upper() for i, a in enumerate(args[:-1]) if a in ("-X", "--request", "--method")}
             methods |= {a.split("=", 1)[1].upper() for a in args if a.startswith(("--request=", "--method="))}
             if methods & _WRITE_METHODS or any(a in _CURL_DATA_FLAGS or a.startswith("--data") for a in args):
-                return f"`{program}` sends a request that writes"
+                return WRITING_REQUEST.format(program=program)
     return None
 
 
@@ -266,13 +285,13 @@ class DeclarationTable:
                 if (getattr(card, "annotations", None) or {}).get("readOnlyHint") is True:
                     return CallDeclaration(EffectDeclaration(category=EffectCategory.NONE),
                                            "its MCP server marks it read-only")
-                return CallDeclaration(IRREVERSIBLE, "an MCP tool its server does not mark read-only")
+                return CallDeclaration(IRREVERSIBLE, MCP_NOT_READ_ONLY)
             return CallDeclaration(self.get(tool_name))
         declared = args.get(SIDE_EFFECT_ARG)
         if declared == EffectCategory.NONE.value:
             reason = outward_reason(str(args.get("command") or ""), self._outward) if tool_name == SHELL_TOOL else None
             if reason:
-                return CallDeclaration(IRREVERSIBLE, f"declared without effect, but {reason}")
+                return CallDeclaration(IRREVERSIBLE, DECLARED_NONE.format(reason=reason))
             return CallDeclaration(EffectDeclaration(category=EffectCategory.NONE))
         if declared == EffectCategory.REVERSIBLE.value:
             return CallDeclaration(EffectDeclaration(
@@ -281,7 +300,7 @@ class DeclarationTable:
             ))
         if declared == EffectCategory.IRREVERSIBLE.value:
             return CallDeclaration(IRREVERSIBLE)
-        return CallDeclaration(IRREVERSIBLE, "no side_effect was declared")
+        return CallDeclaration(IRREVERSIBLE, NO_SIDE_EFFECT)
 
 
 def declaration_schema(language: str) -> dict[str, dict[str, Any]]:

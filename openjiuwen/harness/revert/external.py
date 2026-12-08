@@ -25,6 +25,7 @@ from pathlib import Path
 from openjiuwen.harness.revert.manifest import Entry, EntryKind, Manifest
 from openjiuwen.harness.revert.models import EffectOutcome, PathBackup
 from openjiuwen.harness.revert.objects import ObjectStore, hash_file
+from openjiuwen.harness.revert.reasons import HOLDS_WORKSPACE, IN_STORAGE, TOO_LARGE, TOO_MANY, UNREADABLE
 from openjiuwen.harness.revert.workspace import WorkspaceSnapshot, changed_paths
 
 MAX_ENTRIES = 10_000
@@ -79,7 +80,7 @@ def capture(
             elif stat.S_ISREG(st.st_mode):
                 total += st.st_size
                 if size_cap is not None and total > size_cap:
-                    return None, f"larger than {size_cap} bytes"
+                    return None, TOO_LARGE.format(size=size_cap)
                 digest = objects.put(full, st.st_size, capped=False) if objects is not None else hash_file(full)
                 entry = Entry(EntryKind.FILE, digest, st.st_size, st.st_mtime_ns, st.st_ino, st.st_mode)
             else:
@@ -89,10 +90,10 @@ def capture(
                 return None, None
             continue  # Removed while being read.
         except OSError as exc:
-            return None, f"cannot back up {full}: {exc.strerror or exc}"
+            return None, UNREADABLE.format(path=full, error=exc.strerror or exc)
         entries[full.relative_to(path.parent).as_posix()] = entry
         if max_entries is not None and len(entries) > max_entries:
-            return None, f"more than {max_entries} entries"
+            return None, TOO_MANY.format(count=max_entries)
     return entries, None
 
 
@@ -124,9 +125,9 @@ def back_up_paths(
         if path == workspace_root or workspace_root in path.parents:
             continue  # The workspace snapshot covers it.
         if path in workspace_root.parents:
-            backups.append(PathBackup(path=str(path), error="it holds the workspace"))
+            backups.append(PathBackup(path=str(path), error=HOLDS_WORKSPACE))
         elif path == storage_dir or storage_dir in path.parents or path in storage_dir.parents:
-            backups.append(PathBackup(path=str(path), error="it overlaps the revert storage"))
+            backups.append(PathBackup(path=str(path), error=IN_STORAGE))
         else:
             entries, error = capture(path, objects, size_cap)
             backups.append(PathBackup(path=str(path), before=_lists(entries), error=error))

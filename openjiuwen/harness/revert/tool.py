@@ -23,7 +23,8 @@ from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmInterruptRail
 from openjiuwen.harness.rails.interrupt.interrupt_base import InterruptDecision
 from openjiuwen.harness.revert.effects import parse_args
 from openjiuwen.harness.revert.models import Initiator, RoundView, RevertApproval, RevertPlan
-from openjiuwen.harness.revert.presentation import blocker_text, plan_action
+from openjiuwen.harness.revert.presentation import plan_action
+from openjiuwen.harness.revert.reasons import reason_text
 
 if TYPE_CHECKING:
     from openjiuwen.harness.revert.manager import RevertManager
@@ -98,7 +99,7 @@ def render_plan(plan: RevertPlan, language: str = "en") -> str:
                          else f"Included because it changed {shared} after #{op.pulled_by}")
         lines.extend(f"  - {plan_action(action, cn)}" for action in op.actions)
         prefix = "  ! 无法撤销：" if cn else "  ! cannot revert: "
-        lines.extend(prefix + blocker_text(reason, cn) for reason in op.blockers)
+        lines.extend(prefix + reason_text(reason, cn) for reason in op.blockers)
     if plan.changed_after:
         prefix = "保留之后被改过的路径：" if cn else "Changed by someone after the agent, kept as they are: "
         lines.extend(["", prefix + ", ".join(plan.changed_after)])
@@ -196,9 +197,7 @@ class RevertConfirmRail(ConfirmInterruptRail):
             except Exception as exc:  # Bad numbers or a greyed operation: tell the model, ask nobody.
                 return self.reject(tool_result=f"Revert was not planned: {exc}")
             self._plans[call_id] = plan.plan_id
-            agent = self._manager.rail().deep_agent
-            configured = getattr(getattr(agent, "system_prompt_builder", None), "language", "cn")
-            language = "en" if str(configured).lower().startswith("en") else "cn"
+            language = self._manager.display_language()  # The person's, which may differ from the agent's.
             return self.interrupt(InterruptRequest(
                 message=render_plan(plan, language), payload_schema=self.request.payload_schema,
                 ui_options=self._options(language), metadata={"revert_plan": plan.model_dump(mode="json")},

@@ -75,16 +75,16 @@ class RevertRail(DeepAgentRail):
 
     def init(self, agent) -> None:
         self._deep_agent = agent
+        self._manager.prepare_agent(agent)
         if self._manager.model_tool and not self._tools:
             from openjiuwen.harness.revert.tool import ListRevertibleOperationsTool, RevertOperationsTool
 
-            language = getattr(getattr(agent, "system_prompt_builder", None), "language", "cn")
+            language = self._manager.language
             self._tools = [
                 ListRevertibleOperationsTool(self._manager, language), RevertOperationsTool(self._manager, language),
             ]
             for tool in self._tools:
                 agent.ability_manager.add_ability(tool.card, tool)
-        self._manager.prepare_agent(agent)
 
     def uninit(self, agent) -> None:
         for tool in self._tools:

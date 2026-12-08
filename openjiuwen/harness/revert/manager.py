@@ -41,6 +41,7 @@ from openjiuwen.core.foundation.store.base_kv_store import BaseKVStore
 from openjiuwen.core.foundation.store.kv.db_based_kv_store import DbBasedKVStore
 from openjiuwen.core.foundation.tool.mcp.base import McpToolCard
 from openjiuwen.core.sys_operation.execution_environment import ExecutionEnvironment, execution_environment_scope
+from openjiuwen.harness.prompts import resolve_language
 from openjiuwen.harness.revert import planning
 from openjiuwen.harness.revert.dependencies import (
     by_list,
@@ -57,6 +58,7 @@ from openjiuwen.harness.revert.dependencies import (
 )
 from openjiuwen.harness.revert.effects import (
     DEFAULT_OUTWARD_COMMANDS,
+    DISPATCH_TOOLS,
     EXTERNAL_PATHS_ARG,
     FILE_WRITING_TOOLS,
     PER_CALL_TOOLS,
@@ -101,6 +103,7 @@ from openjiuwen.harness.revert.models import (
 from openjiuwen.harness.revert.objects import ObjectStore
 from openjiuwen.harness.revert.presentation import FROM_LISTS, MODEL_GIVEN, action_text
 from openjiuwen.harness.revert.processes import process_start_time, stop_process_group
+from openjiuwen.harness.revert.reasons import IN_SANDBOX, LIST_UNREAD_AFTER, LIST_UNREAD_BEFORE
 from openjiuwen.harness.revert.rail import RevertRail
 from openjiuwen.harness.revert.store import RevertStore
 from openjiuwen.harness.revert.tool import RevertConfirmRail
@@ -185,6 +188,9 @@ class RevertManager:
         on_event: Called with every :class:`RevertEvent`.
         model_tool: Give the model ``list_revertible_operations`` and ``revert_operations``.
             Every model revert waits for a person through the rail from :meth:`rails`.
+        display_language: Returns the language, ``cn`` or ``en``, of the person who confirms a
+            model's revert, such as the host's interface language; asked each time a
+            confirmation is shown. ``None``: the agent's language.
     """
 
     def __init__(
@@ -201,6 +207,7 @@ class RevertManager:
         outward_commands: frozenset[str] = DEFAULT_OUTWARD_COMMANDS,
         on_event: EventListener | None = None,
         model_tool: bool = True,
+        display_language: Callable[[], str] | None = None,
     ):
         self._storage_dir = Path(storage_dir).expanduser().resolve() if storage_dir else DEFAULT_STORAGE_DIR
         self._kv_store = kv_store
@@ -213,6 +220,7 @@ class RevertManager:
         self._declarations = DeclarationTable(declarations, frozenset(outward_commands))
         self._on_event = on_event
         self._model_tool = model_tool
+        self._display_language = display_language
         self._rail = RevertRail(self)
         self._confirm_rail = RevertConfirmRail(self)
         self._workspace: WorkspaceSnapshot | None = None
@@ -243,6 +251,15 @@ class RevertManager:
     @property
     def model_tool(self) -> bool:
         return self._model_tool
+
+    @property
+    def language(self) -> str:
+        """The agent's language, ``cn`` or ``en``: of the model's revert tools and the notes it gets."""
+        return self._language
+
+    def display_language(self) -> str:
+        """The language of the person who confirms a model's revert: the host's, else the agent's."""
+        return resolve_language(self._display_language()) if self._display_language else self._language
 
     def rail(self) -> RevertRail:
         """The recording rail; register it, and :meth:`rails` when the model may ask for a revert."""
@@ -294,11 +311,10 @@ class RevertManager:
 
     def prepare_agent(self, deep_agent: "DeepAgent") -> None:
         """Add the declaration arguments to shell and code calls; run calls that may write one at a time."""
+        self._language = resolve_language(getattr(deep_agent.deep_config, "language", None))
         react_agent = deep_agent.react_agent
         if react_agent is None:
             return
-        language = str(getattr(deep_agent.deep_config, "language", "") or "").lower()
-        self._language = "en" if language.startswith("en") else "cn"
         manager = react_agent.ability_manager
         for name in PER_CALL_TOOLS:
             card = manager.get(name) if self._declarations.declared_per_call(name) else None
@@ -831,10 +847,8 @@ class RevertManager:
         inputs = ctx.inputs
         call_id = str(getattr(getattr(inputs, "tool_call", None), "id", "") or "")
         tool_name = str(getattr(inputs, "tool_name", "") or "")
-        if tool_name == "tool_call" and self._is_discovery_dispatch():
-            # The target re-enters the tool rails with its own call id. Keep the
-            # wrapper's normal scheduling, but take snapshots only around the target.
-            return
+        if tool_name in DISPATCH_TOOLS:
+            return  # The tool it runs comes back through here with its own call id and is recorded then.
         skips = ctx.extra.get("_skip_tool_calls")
         if ctx.extra.get("_skip_tool") or (isinstance(skips, dict) and skips.get(call_id)):
             return  # An earlier rail already decided this call does not run.
@@ -961,10 +975,8 @@ class RevertManager:
         for manager, old_global in before.global_before.items():
             new_global = await asyncio.to_thread(list_global, manager)
             if old_global is None or new_global is None:  # No reliable difference: nothing is guessed.
-                when = "before" if old_global is None else "after"
-                record.generated_cannot.append(
-                    f"the {manager} global package list could not be read {when} the call, so what the call "
-                    f"installed, removed or changed with {manager} is unknown and is not reverted")
+                unread = LIST_UNREAD_BEFORE if old_global is None else LIST_UNREAD_AFTER
+                record.generated_cannot.append(unread.format(manager=manager))
                 continue
             command, cannot = global_revert(manager, old_global, new_global)
             record.generated_revert.extend([command] if command else [])
@@ -998,17 +1010,9 @@ class RevertManager:
 
     def _back_up(self, declared: list[str], cwd: Path) -> list[PathBackup]:
         if self._workspace is None or self._outside_objects is None:
-            return [PathBackup(path=path, error="the workspace runs in a sandbox, outside this machine")
-                    for path in declared]
+            return [PathBackup(path=path, error=IN_SANDBOX) for path in declared]
         return back_up_paths(declared, cwd, self._workspace.root, self._storage_dir, self._outside_objects,
                              self._file_size_cap)
-
-    def _is_discovery_dispatch(self) -> bool:
-        from openjiuwen.core.runner import Runner
-        from openjiuwen.harness.tools.tool_discovery.tool_call import ToolCallTool
-
-        card = self._rail.deep_agent.ability_manager.get(ToolCallTool.TOOL_NAME)
-        return card is not None and isinstance(Runner.resource_mgr.get_tool(tool_id=card.id), ToolCallTool)
 
     def _mcp_card(self, tool_name: str) -> McpToolCard | None:
         """The card an MCP server listed for a model-facing tool name; else ``None``."""
