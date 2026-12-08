@@ -166,7 +166,7 @@ class _Before:
 class RevertManager:
     """Records the effects of a DeepAgent's tool calls and reverts chosen calls once a person confirms.
 
-    Register :meth:`rail` on the agent. Records persist in ``kv_store``, by
+    Put :meth:`rails` on the agent, or call :meth:`attach` before each round. Records persist in ``kv_store``, by
     default a SQLite file under ``storage_dir``; file content is kept under
     ``storage_dir/objects``. Both survive a restart.
 
@@ -191,6 +191,11 @@ class RevertManager:
         display_language: Returns the language, ``cn`` or ``en``, of the person who confirms a
             model's revert, such as the host's interface language; asked each time a
             confirmation is shown. ``None``: the agent's language.
+        command_check: Checks a reverse command once more before it runs unattended, after the
+            built-in checks (shell injection, the deny rules of the agent's
+            ``PermissionInterruptRail``). Gets the agent and the command; returns why the command
+            must not run, or ``None``. For a host whose permission rules the built-in check does
+            not find, such as rules held by a rail that wraps the permission rail.
     """
 
     def __init__(
@@ -208,6 +213,7 @@ class RevertManager:
         on_event: EventListener | None = None,
         model_tool: bool = True,
         display_language: Callable[[], str] | None = None,
+        command_check: Callable[["DeepAgent", str], str | None] | None = None,
     ):
         self._storage_dir = Path(storage_dir).expanduser().resolve() if storage_dir else DEFAULT_STORAGE_DIR
         self._kv_store = kv_store
@@ -221,6 +227,7 @@ class RevertManager:
         self._on_event = on_event
         self._model_tool = model_tool
         self._display_language = display_language
+        self._command_check = command_check
         self._rail = RevertRail(self)
         self._confirm_rail = RevertConfirmRail(self)
         self._workspace: WorkspaceSnapshot | None = None
@@ -268,6 +275,22 @@ class RevertManager:
     def rails(self) -> list:
         """Every rail to register on the DeepAgent: recording, and confirmation of the model's revert."""
         return [self._rail, self._confirm_rail] if self._model_tool else [self._rail]
+
+    async def attach(self, deep_agent: "DeepAgent") -> None:
+        """Put :meth:`rails` on ``deep_agent``; a host calls it before every round.
+
+        Rails already on the agent stay; rails a hot reload dropped go back on. When the host
+        rebuilt its agent, the rails leave the old one, so this manager records the session on
+        the new agent and its records continue.
+        """
+        old = self._rail.deep_agent
+        if old is not None and old is not deep_agent:
+            for rail in self.rails():
+                await old.unregister_rail(rail)
+        configured = deep_agent.configured_rails()
+        for rail in self.rails():
+            if rail not in configured:
+                await deep_agent.register_rail(rail)
 
     def check_workspace(self, workspace_root: str | Path) -> None:
         """Refuse storage inside the workspace, where the agent's tools could rewrite it."""
@@ -708,7 +731,12 @@ class RevertManager:
                 level, rule = engine.evaluate_global_policy_directly(SHELL_TOOL, {"command": command})
                 if level == PermissionLevel.DENY:
                     return f"the command is denied by the permission policy ({rule})"
-        return None
+        if self._command_check is None or deep_agent is None:
+            return None
+        try:
+            return self._command_check(deep_agent, command)
+        except Exception as exc:  # A check that cannot decide does not let the command run unattended.
+            return f"the host's command check failed: {type(exc).__name__}: {exc}"
 
     async def _invoke_tool(self, tool_name: str, args: dict) -> object:
         from openjiuwen.core.runner import Runner
