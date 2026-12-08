@@ -194,6 +194,7 @@ function planBody(plan) {
         html += `<label>· ${ACTION[a.kind]} <code>${esc(a.target)}</code></label>`;
       }
       if (later(a)) html += `<label class="warn">　有人为改动，撤销会覆盖或删除：${later(a)}</label>`;
+      if (a.unchecked) html += `<label class="warn">　调用后的状态没有记下（${esc(a.unchecked)}），无法确认之后有没有人改动，撤销仍会恢复到调用前</label>`;
     }
     for (const b of op.blockers) html += `<label class="err">✕ 撤不了：${esc(b)}</label>`;
     html += `</div>`;

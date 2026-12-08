@@ -7,6 +7,7 @@ import json
 import re
 
 from openjiuwen.harness.revert.models import ActionKind, LaterChange, RevertAction
+from openjiuwen.harness.revert.reasons import reason_text
 
 MODEL_GIVEN = "given by the model"
 FROM_LISTS = "built from the package lists"
@@ -52,6 +53,14 @@ def later_text(changes: dict[str, LaterChange], cn: bool) -> str:
     if cn:
         return "、".join(f"{key}（{_LATER[kind][0]}）" for key, kind in sorted(changes.items()))
     return ", ".join(f"{key} ({_LATER[kind][1]})" for key, kind in sorted(changes.items()))
+
+
+def unchecked_text(actions: list[RevertAction], cn: bool) -> str:
+    """Outside paths not recorded after the call, with why, such as ``/data/out（条目数超过 10000）``."""
+    marked = sorted((a for a in actions if a.unchecked), key=lambda a: a.target)
+    if cn:
+        return "、".join(f"{a.target}（{reason_text(a.unchecked, cn)}）" for a in marked)
+    return ", ".join(f"{a.target} ({a.unchecked})" for a in marked)
 
 
 def plan_action(action: RevertAction, cn: bool) -> str:

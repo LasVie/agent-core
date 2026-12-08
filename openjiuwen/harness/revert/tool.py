@@ -23,7 +23,7 @@ from openjiuwen.harness.rails.interrupt.confirm_rail import ConfirmInterruptRail
 from openjiuwen.harness.rails.interrupt.interrupt_base import InterruptDecision
 from openjiuwen.harness.revert.effects import parse_args
 from openjiuwen.harness.revert.models import Initiator, RoundView, RevertApproval, RevertPlan
-from openjiuwen.harness.revert.presentation import later_text, plan_action
+from openjiuwen.harness.revert.presentation import later_text, plan_action, unchecked_text
 from openjiuwen.harness.revert.reasons import reason_text
 
 if TYPE_CHECKING:
@@ -105,6 +105,12 @@ def render_plan(plan: RevertPlan, language: str = "en") -> str:
         prefix = ("撤销会覆盖或删除之后的人为改动：" if cn
                   else "This revert overwrites or deletes later changes by someone else: ")
         lines.extend(["", prefix + later_text(later, cn)])
+    unchecked = unchecked_text([action for op in plan.operations for action in op.actions], cn)
+    if unchecked:
+        prefix = ("调用后的状态没有记下，无法确认之后有没有人改动，撤销仍会恢复到调用前：" if cn
+                  else "Not recorded after the call, so later changes by someone else cannot be told; "
+                       "the revert still puts them back to before the call: ")
+        lines.extend(["", prefix + unchecked])
     return "\n".join(lines)
 
 

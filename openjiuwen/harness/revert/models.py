@@ -218,6 +218,10 @@ class RevertAction(BaseModel):
     overwrites: dict[str, LaterChange] = Field(default_factory=dict)
     """What someone changed after the agent that this action overwrites or deletes: a path, an
     environment, or ``<env>::<package>``. Shown to the person; it does not stop the action."""
+    unchecked: str = ""
+    """For an outside path whose state after the call was not recorded: why, such as
+    ``more than 10000 entries``. Later changes by someone else cannot be told there; the
+    action still puts the path back. Shown to the person; it does not stop the action."""
     outcome: EffectOutcome | None = None
     message: str = ""
 

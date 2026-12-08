@@ -101,7 +101,7 @@ from openjiuwen.harness.revert.models import (
     RevertStatus,
 )
 from openjiuwen.harness.revert.objects import ObjectStore
-from openjiuwen.harness.revert.presentation import FROM_LISTS, MODEL_GIVEN, action_text, later_text
+from openjiuwen.harness.revert.presentation import FROM_LISTS, MODEL_GIVEN, action_text, later_text, unchecked_text
 from openjiuwen.harness.revert.processes import process_start_time, stop_process_group
 from openjiuwen.harness.revert.reasons import IN_SANDBOX, LIST_UNREAD_AFTER, LIST_UNREAD_BEFORE
 from openjiuwen.harness.revert.rail import RevertRail
@@ -485,7 +485,12 @@ class RevertManager:
                 seen.add(backup.path)
                 action = next((a for a in planned.actions
                                if a.kind == ActionKind.EXTERNAL and a.target == backup.path), None)
-                kind = await asyncio.to_thread(later_change, backup) if action is not None else None
+                if action is None:
+                    continue
+                if backup.after_error is not None:  # Nothing recorded after the call to compare with.
+                    action.unchecked = backup.after_error
+                    continue
+                kind = await asyncio.to_thread(later_change, backup)
                 if kind is not None:
                     action.overwrites[backup.path] = kind
 
@@ -778,6 +783,11 @@ class RevertManager:
             if overwritten:
                 items.append(("覆盖或删除了之后的人为改动：" if cn
                               else "overwrote or deleted later changes by someone else: ") + later_text(overwritten, cn))
+            unchecked = unchecked_text(done, cn)
+            if unchecked:
+                items.append(("调用后的状态没有记下，无法确认是否覆盖了之后的人为改动：" if cn
+                              else "not recorded after the call, so whether this overwrote later changes by "
+                                   "someone else is unknown: ") + unchecked)
             items += [(f"已提交、尚未确认：{action_text(a, cn, done=False)}（{a.message}）；它的效果可能还在" if cn
                        else f"submitted, not confirmed: {action_text(a, cn, done=False)} ({a.message}); "
                             "its effect may still be there")
