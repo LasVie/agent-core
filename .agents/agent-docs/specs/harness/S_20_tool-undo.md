@@ -110,7 +110,9 @@ files:
     被连带的操作写明连带原因，末尾写整体结果。
 16. **调用后读不回的外部路径照样记录、照样撤销**：外部路径调用后的记录失败（超过 `file_size_cap`、读不了）时，原因记在
     `PathBackup.after_error`，备份留在记录里，照记一条 `EXTERNAL` 改动。撤销按调用前的备份写回（或删除），与读回成功的路径相同；
-    只是无法比较人为改动（不变量 7）。只有调用前没备份成的路径（`PathBackup.error`）才是 blocker。
+    只是无法比较人为改动（不变量 7），改为提示：该路径最新一次调用的 `after_error` 记进对应 `EXTERNAL` 动作的 `RevertAction.unchecked`，
+    确认单写"调用后的状态没有记下，无法确认之后有没有人改动，撤销仍会恢复到调用前：<路径>（<原因>）"，撤销结果和给模型的说明写
+    "调用后的状态没有记下，无法确认是否覆盖了之后的人为改动：…"。只有调用前没备份成的路径（`PathBackup.error`）才是 blocker。
 17. **只改了权限的目录恢复它自己的权限**：改前改后都是目录、只有权限位不同时，撤销单有一个 `MODE` 动作，`detail` 为"现在 → 恢复后"
     （如 `0700 → 0755`）。执行只对该目录 `chmod`，不动里面的东西；读回权限与改前一致才记 `REVERTED`，否则记 `FAILED` 并写原因
     （如 `chmod failed: Operation not permitted`）。之后被人改过权限的目录照样恢复，并按不变量 7 标注。
@@ -214,7 +216,7 @@ files:
 | `PathBackup` | 内嵌于 `OperationRecord.external_backups` | `path`；`before`（调用前的条目，`None` 为不存在）与 `error`（调用前没备份的原因）；`after`/`after_taken`（调用后的条目）与 `after_error`（调用后没读回的原因，不变量 16） |
 | `RoundRecord` | `revert:<会话>:round:<6 位号>`，`revert:<会话>:round_seq` | 轮号、用户输入前 200 字、起止时间 |
 | `RoundView` / `OperationView` | `list_rounds` 计算，不存储 | 每个操作：`status`、`revertible`、`reason`、`interrupted`、`reverted_by`、`reverted_partly`、`revert_of`、`files`、`revert`；宿主按 `interrupted` 区分已中断与仍在运行 |
-| `RevertPlan` | `revert:plan:<id>` | `selected`、`operations`（降序）、`changed_after`（不变量 7）、`signature`、`status`、`revert_op_id`。每个操作（`PlannedOperation`）：`pulled_in`、`pulled_by`、`shared`、`irreversible`、`actions`（每个 `RevertAction` 带 `overwrites`）、`blockers`，执行后 `reverted`、`partial` |
+| `RevertPlan` | `revert:plan:<id>` | `selected`、`operations`（降序）、`changed_after`（不变量 7）、`signature`、`status`、`revert_op_id`。每个操作（`PlannedOperation`）：`pulled_in`、`pulled_by`、`shared`、`irreversible`、`actions`（每个 `RevertAction` 带 `overwrites`；调用后读不回的外部路径带 `unchecked`，不变量 16）、`blockers`，执行后 `reverted`、`partial` |
 | 待写说明 | `revert:<会话>:notes` | `[{"id", "text"}]`，id 为撤销单号；写进上下文并保存后移除（不变量 1） |
 | 基线清单 | `revert:workspace:<工作区键>:baseline` | 每轮结束保存，下次进程复用其 stat 缓存 |
 | 文件内容 | `storage_dir/objects/<工作区键>/<sha256 前两位>/<sha256>` | 按内容寻址，能克隆时克隆 |
