@@ -85,6 +85,12 @@ files:
     记录的 `reverted_partly` 为真（清单 `OperationView.reverted_partly`）。撤销单只有在每个操作都已撤销且没有 `partial` 时才是 `COMPLETED`、发 `REVERT_APPLIED`；
     否则是 `PARTIAL`、发 `REVERT_PARTIAL`。给模型的说明逐项写"已…"（撤掉的）、"已保留"（留下的路径及原因）、"仍然有效、撤不回"（blockers），
     被连带的操作写明连带原因，末尾写整体结果。
+16. **调用后读不回的外部路径照样记录、不可撤销**：外部路径调用后的记录失败（超过 `file_size_cap`、读不了）时，原因记在
+    `PathBackup.after_error`，备份留在记录里，照记一条 `EXTERNAL` 改动。操作照常列出、`revertible=false`，
+    `planning.blockers` 写明调用新建（或写过）该路径、调用后状态记录失败的原因。撤销单不给这个路径动作；操作被连带时该路径原样保留。
+17. **只改了权限的目录恢复它自己的权限**：改前改后都是目录、只有权限位不同时，撤销单有一个 `MODE` 动作，`detail` 为"现在 → 恢复后"
+    （如 `0700 → 0755`）。执行只对该目录 `chmod`，不动里面的东西；读回权限与改前一致才记 `REVERTED`，否则记 `FAILED` 并写原因
+    （如 `chmod failed: Operation not permitted`）。之后被人改过权限的目录按不变量 7 处理。
 
 ## 接口契约
 
@@ -129,7 +135,8 @@ files:
 
 单个操作内依次执行：`STOP`（按 pid 停止所在进程组，pid 与自身同组时只停该进程，并核对启动时间）→ `COMMAND`（声明的撤销命令或撤销工具、
 由全局包列表生成的命令；shell 命令先过 `check_injection`，再用已挂载 `PermissionInterruptRail` 的 `engine` 按全局策略复查，`DENY` 则不执行）→
-`WRITE`/`DELETE`（写回改前内容或删除，目录只在为空时删除，不为空时保留并记 `NOT_EMPTY`，见不变量 15）→ `REMOVE_ENV`/`RESTORE_ENV`（见不变量 14）→ `EXTERNAL`（写回外部路径备份）。
+`WRITE`/`DELETE`（写回改前内容或删除，目录只在为空时删除，不为空时保留并记 `NOT_EMPTY`，见不变量 15）→ `MODE`（恢复目录自身的权限，见不变量 17）→
+`REMOVE_ENV`/`RESTORE_ENV`（见不变量 14）→ `EXTERNAL`（写回外部路径备份；调用后读不回的路径没有这个动作，见不变量 16）。
 `RESTORE_ENV` 的 `detail` 写明逐包变化，例如 `foo 1.1 → 1.0`、`uninstall bar 2.0`；整体恢复的环境写 `the whole environment, as before the call: …`。
 命令与工具在 agent 的执行环境中直接调用，不经过模型与 rail。`RevertApproval.cancelled_actions` 中的动作记 `CANCELLED`。
 
@@ -139,6 +146,7 @@ files:
 |---|---|---|
 | `OperationRecord` | `revert:<会话>:op:<12 位号>`，序号 `revert:<会话>:op_seq` | `changes`、`revert_tool`/`revert_args`、`generated_revert`/`generated_cannot`、`packages_before`、`external_backups`、`pid`/`pid_started`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为已中断、结果未知（不变量 13） |
 | `Change` | 内嵌 | `PATH`（值为清单条目列表）、`PACKAGE`、`ENVIRONMENT`（`"present"`/`None`）、`GLOBAL`（`<manager>::<name>`）、`EXTERNAL`、`PROCESS` |
+| `PathBackup` | 内嵌于 `OperationRecord.external_backups` | `path`；`before`（调用前的条目，`None` 为不存在）与 `error`（调用前没备份的原因）；`after`/`after_taken`（调用后的条目）与 `after_error`（调用后没读回的原因，不变量 16） |
 | `RoundRecord` | `revert:<会话>:round:<6 位号>`，`revert:<会话>:round_seq` | 轮号、用户输入前 200 字、起止时间 |
 | `RoundView` / `OperationView` | `list_rounds` 计算，不存储 | 每个操作：`status`、`revertible`、`reason`、`interrupted`、`reverted_by`、`reverted_partly`、`revert_of`、`files`、`revert`；宿主按 `interrupted` 区分已中断与仍在运行 |
 | `RevertPlan` | `revert:plan:<id>` | `selected`、`operations`（降序）、`changed_after`、`signature`、`status`、`revert_op_id`。每个操作（`PlannedOperation`）：`pulled_in`、`pulled_by`、`shared`、`irreversible`、`actions`、`blockers`，执行后 `reverted`、`partial` |

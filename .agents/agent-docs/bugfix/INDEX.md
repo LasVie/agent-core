@@ -234,6 +234,8 @@ generated: true
 | [B_20261208_0123_package-revert-removes-later-install](harness/B_20261208_0123_package-revert-removes-later-install.md) | B | 撤销一次包升级，卸载了之后独立安装的包 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261208_0220_revert-result-counts-kept-parts-done](harness/B_20261208_0220_revert-result-counts-kept-parts-done.md) | B | 撤销结果把留下的部分算作完成 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261208_0221_revert-note-lost-before-delivery](harness/B_20261208_0221_revert-note-lost-before-delivery.md) | B | 撤销说明在送达模型前出队，下一轮出错时丢失 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_0910_outside-file-unread-after-call-unlisted](harness/B_20261208_0910_outside-file-unread-after-call-unlisted.md) | B | 工作区外新建的文件调用后读不回，操作从撤销清单消失 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261208_0911_directory-permission-revert-does-nothing](harness/B_20261208_0911_directory-permission-revert-does-nothing.md) | B | 只改了已有目录的权限，撤销报告成功但权限没有恢复 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 
 <a id="module-harness-moa"></a>
 
