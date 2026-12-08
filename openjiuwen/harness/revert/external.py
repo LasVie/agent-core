@@ -5,7 +5,9 @@
 The model lists in ``external_paths`` the outside paths a call writes. Before the
 call each path is backed up: file content goes to the object store and the list
 of entries to the call's operation record; a path that does not exist is recorded
-as absent. Right after the call the path is recorded again, by content only.
+as absent. Right after the call the path is recorded again, by content only; when
+that fails (too large, unreadable) the reason is kept and the path is not put back,
+since nobody could tell whether it still holds what the call left.
 
 Reverting the call puts a path back as it was before the call, or deletes it when it
 was absent. If the path no longer holds what the call left, someone changed it
@@ -136,8 +138,8 @@ def record_after(backup: PathBackup, size_cap: int | None) -> PathBackup:
     if backup.error is not None:
         return backup
     entries, error = capture(Path(backup.path), None, size_cap)
-    if error is not None:
-        return backup
+    if error is not None:  # Kept with the reason: the call did write the path, it only could not be read back.
+        return backup.model_copy(update={"after_error": error})
     return backup.model_copy(update={"after": _lists(entries), "after_taken": True})
 
 

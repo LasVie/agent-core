@@ -81,6 +81,8 @@ class PathBackup(BaseModel):
     """Why the path was not backed up; it cannot be put back then."""
     after: dict[str, list] | None = None
     after_taken: bool = False
+    after_error: str | None = None
+    """Why what the call left at the path could not be recorded; the path is then neither checked nor put back."""
 
 
 class Initiator(str, Enum):
@@ -179,6 +181,8 @@ class ActionKind(str, Enum):
     RESTORE_ENV = "restore_env"
     WRITE = "write"
     DELETE = "delete"
+    MODE = "mode"
+    """Put back the permissions of a directory that is still there; ``detail`` reads ``0700 → 0755``."""
     EXTERNAL = "external"
 
 

@@ -458,6 +458,8 @@ class RevertManager:
                 add(ActionKind.DELETE, change.key)
             elif Entry.from_list(change.before).kind != EntryKind.DIR or change.after is None:
                 add(ActionKind.WRITE, change.key)
+            elif planning.mode_detail(change):  # A directory still there that only got other permissions.
+                add(ActionKind.MODE, change.key, planning.mode_detail(change))
         for env, before in sorted(record.packages_before.items()):
             detail = planning.package_detail(record, env)
             if before is None:
@@ -468,7 +470,7 @@ class RevertManager:
                 whole = "the whole environment, as before the call"
                 add(ActionKind.RESTORE_ENV, env, f"{whole}: {detail}" if detail else whole)
         for backup in record.external_backups:
-            if backup.error is None:
+            if backup.error is None and backup.after_error is None:
                 add(ActionKind.EXTERNAL, backup.path)
         return actions
 
@@ -554,6 +556,7 @@ class RevertManager:
     ) -> None:
         wanted: dict[str, Entry | None] = {}
         writes: dict[str, RevertAction] = {}
+        modes: dict[str, RevertAction] = {}
         for action in planned.actions:
             if action.action_id in approval.cancelled_actions:
                 action.outcome = EffectOutcome.CANCELLED
@@ -566,9 +569,12 @@ class RevertManager:
                 action.outcome, action.message = (
                     (EffectOutcome.FAILED, error) if error else (EffectOutcome.REVERTED, "")
                 )
-            elif action.kind in (ActionKind.WRITE, ActionKind.DELETE):
+            elif action.kind in (ActionKind.WRITE, ActionKind.DELETE, ActionKind.MODE):
                 if action.target in plan.changed_after and action.target not in approval.include_changed:
                     action.outcome, action.message = EffectOutcome.KEPT, "changed after the agent; kept as it is"
+                    continue
+                if action.kind == ActionKind.MODE:
+                    modes[action.target] = action
                     continue
                 change = next(c for c in planning.path_changes(record) if c.key == action.target)
                 wanted[action.target] = Entry.from_list(change.before) if change.before is not None else None
@@ -584,6 +590,11 @@ class RevertManager:
                     action.message = "the directory still holds things the call did not create"
                 else:
                     action.outcome = EffectOutcome.REVERTED
+        for path, action in modes.items():  # Done only once the permissions read back as before.
+            change = next(c for c in planning.path_changes(record) if c.key == path)
+            mode = Entry.from_list(change.before).mode & 0o7777
+            error = await asyncio.to_thread(self._workspace.set_mode, path, mode)
+            action.outcome, action.message = (EffectOutcome.FAILED, error) if error else (EffectOutcome.REVERTED, "")
         for action in planned.actions:
             if action.outcome is not None:
                 continue
@@ -923,9 +934,11 @@ class RevertManager:
             record.external_backups = await asyncio.to_thread(
                 lambda: [record_after(b, self._file_size_cap) for b in record.external_backups])
             for backup in record.external_backups:
-                if backup.error is None and backup.before != backup.after:
+                if backup.error is None and (backup.after_error is not None or backup.before != backup.after):
                     changes.append(Change(kind=ChangeKind.EXTERNAL, key=backup.path))
-            record.external_backups = [b for b in record.external_backups if b.error is not None or b.before != b.after]
+            # Kept: what changed, and what could not be read before or after the call (then it is not put back).
+            record.external_backups = [b for b in record.external_backups
+                                       if b.error is not None or b.after_error is not None or b.before != b.after]
         record.changes = changes
         return record
 
@@ -1096,6 +1109,10 @@ def _action_text(action: RevertAction, cn: bool, *, done: bool = True) -> str:
         ActionKind.DELETE: ("已删除", "删除", "deleted", "delete"),
         ActionKind.EXTERNAL: ("已写回", "写回", "put back", "put back"),
     }
+    if action.kind == ActionKind.MODE:  # e.g. 已恢复 work/archive/ 权限：0700 → 0755
+        if cn:
+            return f"{'已恢复' if done else '恢复'} {action.target}/ 权限：{action.detail}"
+        return f"{'restored' if done else 'restore'} the permissions of {action.target}/: {action.detail}"
     verb = verbs[action.kind][(0 if done else 1) if cn else (2 if done else 3)]
     text = f"{verb} {action.target}"
     if action.kind == ActionKind.RESTORE_ENV and action.detail:  # Which packages went back, e.g. foo 1.1 → 1.0.

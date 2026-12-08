@@ -4,7 +4,8 @@
 
 A tool call's file changes are the difference between the scan before it and the
 scan after it. Reverting the call writes each changed path back to its entry in the
-scan before, or deletes it when it did not exist then.
+scan before, or deletes it when it did not exist then; a directory that only got other
+permissions gets its old permissions back.
 
 Three kinds of directory stay out of the scans:
 
@@ -200,6 +201,23 @@ class WorkspaceSnapshot:
             else:
                 report.failed.append(path)
         return report
+
+    def set_mode(self, path: str, mode: int) -> str | None:
+        """Give the directory at ``path`` the permission bits ``mode``, the directory only, not what is in it.
+
+        Returns ``None`` once its permissions read back as ``mode``, else why not.
+        """
+        full = self.root / path
+        try:
+            if full.is_symlink() or not full.is_dir():
+                return "it is no longer a directory"
+            os.chmod(full, mode)
+            now = stat.S_IMODE(full.lstat().st_mode)
+        except OSError as exc:
+            return f"chmod failed: {exc.strerror or exc}"
+        if now != mode:
+            return f"its permissions read {now:04o} after chmod, not {mode:04o}"
+        return None
 
     def _write(self, path: str, entry: Entry) -> bool:
         full = self.root / path

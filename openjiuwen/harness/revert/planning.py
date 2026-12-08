@@ -105,6 +105,10 @@ def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda
     for backup in record.external_backups:
         if backup.error is not None:
             reasons.append(f"{backup.path} was not backed up: {backup.error}")
+        elif backup.after_error is not None:
+            done = "created" if backup.before is None else "wrote"
+            reasons.append(f"the call {done} {backup.path}, but its state after the call could not be recorded "
+                           f"({backup.after_error}), so it cannot be checked or put back safely; it is left as it is")
     return reasons
 
 
@@ -175,8 +179,21 @@ def summary(record: OperationRecord) -> list[str]:
         lines.append("write back " + _names(writes))
     if deletes:
         lines.append("delete " + _names(deletes))
-    lines.extend(f"put back {backup.path}" for backup in record.external_backups if backup.error is None)
+    lines.extend(f"restore the permissions of {change.key}: {mode_detail(change)}"
+                 for change in paths if mode_detail(change))
+    lines.extend(f"put back {backup.path}" for backup in record.external_backups
+                 if backup.error is None and backup.after_error is None)
     return lines
+
+
+def mode_detail(change: Change) -> str:
+    """For a directory that is still there with other permissions: ``0700 → 0755``, after then before; else empty."""
+    if change.before is None or change.after is None:
+        return ""
+    before, after = Entry.from_list(change.before), Entry.from_list(change.after)
+    if before.kind != EntryKind.DIR or after.kind != EntryKind.DIR:
+        return ""
+    return f"{after.mode & 0o7777:04o} → {before.mode & 0o7777:04o}"
 
 
 def _names(paths: list[str], limit: int = 3) -> str:
