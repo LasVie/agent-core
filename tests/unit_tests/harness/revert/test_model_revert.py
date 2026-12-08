@@ -93,8 +93,8 @@ async def test_a_model_revert_of_an_unknown_number_is_refused_without_asking(tmp
 
 
 class _OtherTool(Tool):
-    def __init__(self):
-        super().__init__(ToolCard(id="other_tool_probe", name="other_tool", description="Another tool.",
+    def __init__(self, name="other_tool"):
+        super().__init__(ToolCard(id=f"{name}_probe", name=name, description=f"Another tool: {name}.",
                                   input_params={"type": "object", "properties": {}}))
 
     async def invoke(self, inputs, **kwargs):
@@ -117,14 +117,40 @@ async def test_the_revert_tools_stay_visible_when_tools_load_progressively(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_only_the_dispatched_tool_is_recorded(tmp_path, runner):
+@pytest.mark.parametrize(("name", "args", "recorded"), [
+    ("other_tool", {}, ["other_tool"]),
+    ("cron", {"action": "list"}, []),  # A read through the dispatcher: neither layer is listed.
+])
+async def test_only_the_dispatched_tool_is_recorded(tmp_path, runner, name, args, recorded):
     um = manager(tmp_path)
-    deep = agent(_workspace(tmp_path), um, tools=[_OtherTool()], progressive_tool_enabled=True)
-    lookup = create_tool_call_response("tool_search", '{"query":"other_tool"}', tool_call_id="lookup")
-    call = create_tool_call_response("tool_call", '{"name":"other_tool","args":{}}', tool_call_id="dispatch")
+    deep = agent(_workspace(tmp_path), um, tools=[_OtherTool(name)], progressive_tool_enabled=True)
+    lookup = create_tool_call_response("tool_search", json.dumps({"query": name}), tool_call_id="lookup")
+    call = create_tool_call_response("tool_call", json.dumps({"name": name, "args": args}), tool_call_id="dispatch")
     with scripted(model(lookup, call)):
         await run(deep, "use the deferred tool", "s1")
-    assert [op.tool_name for op in (await ops(um)).values()] == ["other_tool"]
+    assert [op.tool_name for op in (await ops(um)).values()] == recorded
+    assert deep.ability_manager.get("tool_call").parallel_safe is False, \
+        "dispatched calls run one at a time, so the scans around each see only its changes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("shown", "title", "approve"), [
+    ("en", "Revert requested by the model: that was wrong", "Revert"),
+    ("cn", "模型申请撤销：that was wrong", "同意撤销"),
+    (None, None, None),  # No host language: the agent's.
+])
+async def test_the_confirmation_reads_in_the_language_of_the_person_who_answers(
+        tmp_path, runner, shown, title, approve):
+    ws = _workspace(tmp_path)
+    um = manager(tmp_path, display_language=(lambda: shown) if shown else None)
+    llm = model(bash(GEN, "c1"), _revert_call([1]))
+    with scripted(llm):
+        [(_, request)] = pending(await run(agent(ws, um), "make it", "s1"))
+    cn = (shown or um.language) == "cn"
+    assert request.message.splitlines()[0] == (title or ("模型申请撤销：that was wrong" if cn
+                                                         else "Revert requested by the model: that was wrong"))
+    assert request.ui_options[0]["label"] == (approve or ("同意撤销" if cn else "Revert"))
+    assert "#1 bash" in request.message and "report.md" in request.message, "paths stay as they are"
 
 
 @pytest.mark.parametrize(("tool_name", "arguments"), [
