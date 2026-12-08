@@ -45,7 +45,7 @@ files:
 
 ## 不变量
 
-1. **上下文只追加，说明存进上下文后才出队**：人发起的撤销完成后，说明以撤销单号为 id 存入 `revert:<会话>:notes`。
+1. **上下文只追加，说明存进上下文后才出队**：人发起的撤销完成后，说明以撤销单号为 id 存入 `revert:<所属会话键>:session:<Core 会话键>:notes`。
    下一轮内层 `ON_USER_MESSAGE`（ReAct 已为本轮加载上下文，本轮输入还没写入）把上下文里还没有的说明合成一条 `UserMessage`
    （metadata `source_kind = REVERT_NOTE_SOURCE_KIND`，`revert_note_ids` 列出所含说明的 id）追加进 `ctx.context`，`save_contexts(session)` 成功后才从队列移除。
    写入点不在外层 `BEFORE_INVOKE`：宿主可能在 `BEFORE_INVOKE` 之后、ReAct 加载上下文之前写回更早的上下文状态（WorkSwarm 上一轮的检查点提交晚到时就是这样），先写的说明会被冲掉。
@@ -159,7 +159,7 @@ files:
 | `async apply_revert(approval, *, round_number=None) -> RevertResult` | 见不变量 4、7–9；返回含每个动作结果与给模型的 `note`。`RevertApproval(plan_id, cancelled_actions=[])` 拒绝未知字段（拼错字段名时报错，而不是丢掉人的取舍；已删除的 `include_changed` 同样报错） |
 | `async decline_revert(plan_id) -> RevertPlan` | 撤销单作废 |
 | `bind_workspace(root, *, sandboxed, kept_dirs=frozenset())` / `check_workspace(root)` | 由 rail 调用；沙箱中不扫描文件 |
-| `release_session(session_id) -> bool` / `async delete_session(session_id)` | 让出工作区；删除会话记录（内容仓库保留） |
+| `release_session(session_id) -> bool` / `async delete_session(session_id)` | 让出工作区；删除所属会话的撤销记录、确认单、基线和文件备份 |
 
 ### RevertRail（`harness/revert/rail.py`）
 
@@ -210,16 +210,22 @@ files:
 
 | 数据 | 键 / 位置 | 说明 |
 |---|---|---|
-| `OperationRecord` | `revert:<会话>:op:<12 位号>`，序号 `revert:<会话>:op_seq` | `changes`、`revert_tool`/`revert_args`/`revert_check`（不变量 18）、`cwd`（不变量 20）、`generated_revert`/`generated_cannot`、`packages_before`/`packages_after`（不变量 14、7）、`external_backups`、`pid`/`pid_started`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为已中断、结果未知（不变量 13） |
+| `OperationRecord` | `revert:<所属会话键>:session:<Core 会话键>:op:<12 位号>`，序号 `revert:<所属会话键>:session:<Core 会话键>:op_seq` | `changes`、`revert_tool`/`revert_args`/`revert_check`（不变量 18）、`cwd`（不变量 20）、`generated_revert`/`generated_cannot`、`packages_before`/`packages_after`（不变量 14、7）、`external_backups`、`pid`/`pid_started`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为已中断、结果未知（不变量 13） |
 | `Change` | 内嵌 | `PATH`（值为清单条目列表）、`PACKAGE`、`ENVIRONMENT`（`"present"`/`None`）、`GLOBAL`（`<manager>::<name>`）、`EXTERNAL`、`PROCESS` |
 | 声明（`effects.py`） | `DeclarationTable.for_call` 计算，不存储 | `CallDeclaration(declaration, reason, tracked)`；`EffectDeclaration` 含 `category`、`revert_tool`/`revert_args`/`revert_constants`、`revert_check` |
 | `PathBackup` | 内嵌于 `OperationRecord.external_backups` | `path`；`before`（调用前的条目，`None` 为不存在）与 `error`（调用前没备份的原因）；`after`/`after_taken`（调用后的条目）与 `after_error`（调用后没读回的原因，不变量 16） |
-| `RoundRecord` | `revert:<会话>:round:<6 位号>`，`revert:<会话>:round_seq` | 轮号、用户输入前 200 字、起止时间 |
+| `RoundRecord` | `revert:<所属会话键>:session:<Core 会话键>:round:<6 位号>`，`revert:<所属会话键>:session:<Core 会话键>:round_seq` | 轮号、用户输入前 200 字、起止时间 |
 | `RoundView` / `OperationView` | `list_rounds` 计算，不存储 | 每个操作：`status`、`revertible`、`reason`、`interrupted`、`reverted_by`、`reverted_partly`、`revert_of`、`files`、`revert`；宿主按 `interrupted` 区分已中断与仍在运行 |
-| `RevertPlan` | `revert:plan:<id>` | `selected`、`operations`（降序）、`changed_after`（不变量 7）、`signature`、`status`、`revert_op_id`。每个操作（`PlannedOperation`）：`pulled_in`、`pulled_by`、`shared`、`irreversible`、`actions`（每个 `RevertAction` 带 `overwrites`；调用后读不回的外部路径带 `unchecked`，不变量 16）、`blockers`，执行后 `reverted`、`partial` |
-| 待写说明 | `revert:<会话>:notes` | `[{"id", "text"}]`，id 为撤销单号；写进上下文并保存后移除（不变量 1） |
-| 基线清单 | `revert:workspace:<工作区键>:baseline` | 每轮结束保存，下次进程复用其 stat 缓存 |
-| 文件内容 | `storage_dir/objects/<工作区键>/<sha256 前两位>/<sha256>` | 按内容寻址，能克隆时克隆 |
+| `RevertPlan` | `revert:<所属会话键>:plan:<id>` | `selected`、`operations`（降序）、`changed_after`（不变量 7）、`signature`、`status`、`revert_op_id`。每个操作（`PlannedOperation`）：`pulled_in`、`pulled_by`、`shared`、`irreversible`、`actions`（每个 `RevertAction` 带 `overwrites`；调用后读不回的外部路径带 `unchecked`，不变量 16）、`blockers`，执行后 `reverted`、`partial` |
+| 待写说明 | `revert:<所属会话键>:session:<Core 会话键>:notes` | `[{"id", "text"}]`，id 为撤销单号；写进上下文并保存后移除（不变量 1） |
+| 基线清单 | `revert:<所属会话键>:session:<Core 会话键>:workspace:<工作区键>:baseline` | 每轮结束保存，下次进程复用其 stat 缓存 |
+| 文件内容 | `storage_dir/objects/<所属会话键>/<sha256 前两位>/<sha256>` | 按内容寻址，能克隆时克隆 |
+
+宿主指定的 `storage_owner` 是撤销数据的所有者，省略时使用 Core 会话 ID。上表中的会话键是对应 ID 的完整 SHA-256；锁仍以工作区为单位。
+宿主和 Core 的 ID 可能不同，每轮开始在 `revert:<所属会话键>:records_id` 登记实际 Core ID。
+宿主受理永久删除后调用 `block_session(owner)` 拦住新轮次和确认，调用 `drain_reverts(owner)` 等待已进入执行的确认结束。
+停轮后 `delete_session(owner)` 等待后台备份写入退出，删除该所有者的对象目录与 KV 前缀并释放工作区锁。删除可重复执行，失败向上传递。
+归档保留撤销数据。删除会话保留项目文件和外部路径的当前内容。
 
 ## 与其它 spec 的关系
 

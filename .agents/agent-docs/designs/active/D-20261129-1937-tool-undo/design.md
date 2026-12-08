@@ -331,7 +331,7 @@ flowchart LR
 | `async plan_revert(session_id: str, op_ids: list[int], *, initiator: Initiator = Initiator.HUMAN, reason: str = "") -> RevertPlan` | 人发起时会话须空闲；模型发起由工具在本轮内调用 | 返回含连带项、每对象动作、冲突的撤销单并保存 | 空闲检查失败、操作不存在或已撤销时抛 `BaseError` |
 | `async apply_revert(approval: RevertApproval, *, round_number: int \| None = None) -> RevertResult` | 撤销单已由人确认 | `approval` 给出计划号与人对之后被改过的路径、单个动作的取舍（见 §5.3） | 先用同样的选择重算撤销单，签名不同则拒绝且不做改动；执行动作；写入撤销操作记录；人发起时登记待写入的说明 |
 | `async decline_revert(plan_id: str) -> RevertPlan` | 人拒绝 | 返回作废后的撤销单 | 计划作废；不在等待确认时抛 `BaseError` |
-| `release_session(session_id: str) -> bool`、`async delete_session(session_id: str) -> None` | 宿主切换或删除会话 | 同第一版 | 释放工作区锁 / 删除会话记录（内容仓库保留） |
+| `release_session(session_id: str) -> bool`、`async delete_session(session_id: str) -> None` | 宿主切换或永久删除会话 | 永久删除前停止本会话的写入 | 释放工作区锁 / 删除所属会话的撤销记录、确认单、基线和文件备份 |
 
 ##### RevertRail
 
@@ -392,13 +392,13 @@ flowchart LR
 
 | 数据 | 语义 | 权威位置 | 创建、更新与释放 |
 | --- | --- | --- | --- |
-| `OperationRecord` | 一次工具调用：`op_id`、`round`、`tool_name`、`args_summary`、类别、状态、`changes`、撤销方式、`revert_of`（若本身是撤销）、`initiator`、`reverted_by`。能否撤与原因不存，在 `OperationView` 中按 `planning.blockers` 计算 | kv `revert:<会话>:op:<12 位号>` | `before_tool_call` 写意图，`after_*` 写完成；被撤销时填 `reverted_by` |
+| `OperationRecord` | 一次工具调用：`op_id`、`round`、`tool_name`、`args_summary`、类别、状态、`changes`、撤销方式、`revert_of`（若本身是撤销）、`initiator`、`reverted_by`。能否撤与原因不存，在 `OperationView` 中按 `planning.blockers` 计算 | kv `revert:<所属会话键>:session:<Core 会话键>:op:<12 位号>` | `before_tool_call` 写意图，`after_*` 写完成；被撤销时填 `reverted_by` |
 | `Change` | 一个对象的改动：`kind`（`path` / `package` / `environment` / `global` / `external` / `process`）、`key`、`before`、`after` | 内嵌于 `OperationRecord` | 同上 |
-| 文件内容 | 改前、改后的字节 | `objects/<工作区键>/<sha256 前两位>/<sha256>` | 扫描时写入；清理未实现（§5.11） |
-| 基线清单 | 最近一次扫描结果 | kv `revert:workspace:<工作区键>:baseline` | 内存中每次扫描更新，每轮结束存入 kv |
-| `RoundRecord`（清单视图为 `RoundView`） | 轮号、用户输入前 200 字、起止时间 | kv `revert:<会话>:round:<6 位号>` | `before_invoke` 创建，`after_invoke` 填结束时间 |
-| `RevertPlan` / `RevertResult` | 撤销单与执行结果 | kv `revert:plan:<id>` | `plan_revert` 创建，`apply_revert`/`decline_revert` 更新 |
-| 待写入的说明 | 人发起撤销后、下一轮之前的说明，id 为撤销单号 | kv `revert:<会话>:notes` | `apply_revert` 追加；下一轮 `on_user_message` 写进上下文并保存后移除 |
+| 文件内容 | 改前、改后的字节 | `objects/<所属会话键>/<sha256 前两位>/<sha256>` | 扫描时写入，永久删除会话时回收 |
+| 基线清单 | 最近一次扫描结果 | kv `revert:<所属会话键>:session:<Core 会话键>:workspace:<工作区键>:baseline` | 内存中每次扫描更新，每轮结束存入 kv |
+| `RoundRecord`（清单视图为 `RoundView`） | 轮号、用户输入前 200 字、起止时间 | kv `revert:<所属会话键>:session:<Core 会话键>:round:<6 位号>` | `before_invoke` 创建，`after_invoke` 填结束时间 |
+| `RevertPlan` / `RevertResult` | 撤销单与执行结果 | kv `revert:<所属会话键>:plan:<id>` | `plan_revert` 创建，`apply_revert`/`decline_revert` 更新 |
+| 待写入的说明 | 人发起撤销后、下一轮之前的说明，id 为撤销单号 | kv `revert:<所属会话键>:session:<Core 会话键>:notes` | `apply_revert` 追加；下一轮 `on_user_message` 写进上下文并保存后移除 |
 
 例子中 #8 的记录（节选）：
 
@@ -511,9 +511,9 @@ bash 与代码执行按每次调用的 `side_effect` 声明判断能否撤；对
 - 依赖环境：与调用后记下的包列表（`packages_after`）比较。环境会被整个删除或整体恢复时，所有不同的包都列出；只按包恢复时，只列撤销单改过的包。
 - 外部路径：与调用后读回的状态比较；调用后没读回的不比较。
 
-**存储**（未实现，待办）：每条可撤或已撤操作引用的改前、改后内容都保留，直到会话删除或人清理。总量超过上限（缺省 100 GB）或磁盘剩余低于 20% 时
-只发 `STORAGE_LOW`，不自动删除（沿用第一版 D-11）。提供 `prune(session_id, before_round)` 清理早期轮：
-被清理轮的操作变为灰显"备份已清理"。目前内容只增不减，`STORAGE_LOW` 与 `prune` 都还没有。
+**存储**：同一会话按内容摘要去重，每个会话独立拥有备份。归档保留撤销历史；永久删除清理该会话的操作、轮次、基线、撤销单、待写说明和备份文件。原工作文件保留。
+宿主持久化删除进度，清理失败后可以从断点重试。
+存储容量提醒 `STORAGE_LOW` 和按轮清理 `prune(session_id, before_round)` 仍为待办。
 
 **提示词**：bash 与代码执行的声明参数说明沿用第一版 v2 措辞；新增 `revert_operations` 工具描述，说明它需要人确认、只能撤清单中的操作号。
 
