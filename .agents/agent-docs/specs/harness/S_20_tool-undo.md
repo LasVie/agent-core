@@ -23,7 +23,7 @@ files:
 | 项 | 值 |
 |---|---|
 | 类型 | spec |
-| 关联模块 | `openjiuwen/harness/revert/`（`manager.py` / `rail.py` / `tool.py` / `planning.py` / `models.py` / `store.py` / `workspace.py` / `manifest.py` / `objects.py` / `effects.py` / `dependencies.py` / `external.py` / `processes.py` / `lock.py`） |
+| 关联模块 | `openjiuwen/harness/revert/`（`manager.py` / `rail.py` / `tool.py` / `presentation.py` / `reasons.py` / `planning.py` / `models.py` / `store.py` / `workspace.py` / `manifest.py` / `objects.py` / `effects.py` / `dependencies.py` / `external.py` / `processes.py` / `lock.py`） |
 | 关联设计 | `D-20261129-1937-tool-undo` |
 | 关联 feature | `F_20261130_0350_tool-undo` |
 | 最近一次修订日期 | 2026-12-08 |
@@ -52,7 +52,9 @@ files:
    的只读调用（统一 `cron` 工具的 `status`、`list`、`runs`，见不变量 19）不扫描也不进清单；其余调用在
    `BEFORE_TOOL_CALL` 与 `AFTER_TOOL_CALL`/`ON_TOOL_EXCEPTION` 各扫描一次工作区，两次清单之差即该调用的路径改动。
    `prepare_agent` 把这些工具卡片设为 `parallel_safe=False`，使同一步内可能写入的调用逐个执行，改动归属准确。
-   框架的 `ToolCallTool` 转发到实际工具时，由实际工具负责记录。通过分发器创建定时任务只占一个操作编号，只读查询不占编号。
+   分发工具（`effects.DISPATCH_TOOLS`，即框架的 `tool_call`）本身不记录：它运行的工具回到同一条 rail 链路，用自己的调用编号
+   （`<外层编号>:target`）记录。分发工具仍按上一句设为串行，否则它运行的工具前后两次扫描会混入同一步里别的调用的改动。
+   经分发创建定时任务只占一个操作编号，只读查询不占编号。
 3. **记录先于执行**：意图记录写不进存储时，该调用被跳过（`_skip_tool_calls`），返回错误结果给模型。
 4. **不经确认不执行**：`plan_revert` 只计算并保存撤销单；`apply_revert` 才执行。`initiator=HUMAN` 时会话须没有正在运行的轮。
    `apply_revert` 先用相同选择重算撤销单，`signature` 与确认时不同则拒绝且不做任何改动。
@@ -129,7 +131,7 @@ files:
 
 | 方法 | 语义 |
 |---|---|
-| `RevertManager(*, kv_store=None, storage_dir=None, workspace_root=None, dependency_dirs=..., build_output_dirs=..., file_size_cap=1<<30, use_clones=True, declarations=None, outward_commands=..., on_event=None, model_tool=True)` | 缺省 kv 为 `storage_dir/revert.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/revert`。`workspace_root` 指定扫描目录，缺省为 agent 工作区 |
+| `RevertManager(*, kv_store=None, storage_dir=None, workspace_root=None, dependency_dirs=..., build_output_dirs=..., file_size_cap=1<<30, use_clones=True, declarations=None, outward_commands=..., on_event=None, model_tool=True, display_language=None)` | 缺省 kv 为 `storage_dir/revert.db`（SQLite），`storage_dir` 缺省 `~/.openjiuwen/revert`。`workspace_root` 指定扫描目录，缺省为 agent 工作区。`display_language` 见「模型工具」 |
 | `rails() -> list` | 要注册到 DeepAgent 的全部 rail：`RevertRail`，`model_tool` 为真时再加 `RevertConfirmRail` |
 | `rail() -> RevertRail` | 只取记录 rail |
 | `async list_rounds(session_id, *, limit=None) -> list[RoundView]` | 新轮在前；每轮只含 `planning.listed` 为真的操作：改过东西、作用于工作区外，或还没有结果（见不变量 13） |
@@ -151,7 +153,17 @@ files:
 
 ### 模型工具（`harness/revert/tool.py`）
 
-模型申请撤销时，确认卡按当前 Agent 语言显示动作、连带原因、已知阻碍和默认保留的路径。定时任务的删除动作显示实际任务 ID，选项和动作使用同一语言。
+模型申请撤销时，确认卡显示动作、连带原因、已知阻碍和默认保留的路径。定时任务的删除动作显示实际任务 ID。
+
+两种语言，都经 `prompts.resolve_language` 归一为 `cn` 或 `en`：
+
+- **Agent 语言**（`RevertManager.language`）：取自 `DeepAgentConfig.language`，用于两个工具的描述、清单文字和写给模型的撤销说明。
+- **确认语言**（`RevertManager.display_language()`）：确认卡的正文和选项。宿主用构造参数 `display_language` 传一个无参函数，
+  每次弹卡时调用，返回确认人当前的界面语言；不传时等于 Agent 语言。例：Agent 语言为 `en`、网页切到中文时，
+  确认卡写「删除定时任务 inventory-control」、选项为「同意撤销」，模型收到的说明仍是英文。
+
+阻碍原因的英文原句是 `reasons.py` 中的模板常量，产生原因的模块直接使用这些常量。`reasons.reason_text` 按同一份模板匹配并译成中文，
+字段本身也是原因时逐层翻译（例：`NOT_BACKED_UP` 的 `{error}` 是 `TOO_LARGE`）；匹配不上的原句原样显示。
 
 `model_tool` 为真时 `RevertRail.init` 注册两个工具（卸载时按卡片身份移除）：
 
