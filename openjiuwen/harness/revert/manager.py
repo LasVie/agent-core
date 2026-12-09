@@ -106,12 +106,16 @@ from openjiuwen.harness.revert.models import (
     RevertStatus,
 )
 from openjiuwen.harness.revert.objects import ObjectStore, make_private_dir, remove_tree
-from openjiuwen.harness.revert.presentation import FROM_LISTS, MODEL_GIVEN, action_text, later_text, unchecked_text
+from openjiuwen.harness.revert.presentation import (
+    CWD_UNKNOWN, FROM_LISTS, RUNS_IN, WHOLE_ENVIRONMENT, action_text, later_text, unchecked_text,
+)
 from openjiuwen.core.sys_operation.shell_process_registry import SHELL_PROCESS_REGISTRY
 from openjiuwen.harness.tools.shell.background import BackgroundShellOutput
 from openjiuwen.harness.revert.reasons import (
-    FAILED_CALL_COMMAND, GLOBAL_IN_SANDBOX, IN_SANDBOX, LIST_UNREAD_AFTER, LIST_UNREAD_BEFORE, NO_PROCESS_HANDLE,
-    PROCESS_UNAVAILABLE, STILL_RUNNING, UNOBSERVED_SUBTREE, reason_text,
+    ALREADY_BACK, BLOCKED, CALL_DIR_GONE, DENIED, FAILED_CALL_COMMAND, GLOBAL_IN_SANDBOX, HOST_CHECK_FAILED,
+    IN_SANDBOX, LIST_UNREAD_AFTER, LIST_UNREAD_BEFORE, MANAGER_CHANGED, NO_ANSWER, NO_CALL_DIR, NO_PROCESS_HANDLE,
+    POLICY_UNCHECKED, PREVIOUS_UNKNOWN, PROCESS_UNAVAILABLE, RESULT_UNKNOWN, SAME_OBJECT_FAILED, STILL_RUNNING,
+    TIMED_OUT, UNOBSERVED_SUBTREE, VERIFIED_BY_HAND, reason_text,
 )
 from openjiuwen.harness.revert.rail import RevertRail
 from openjiuwen.harness.revert.store import RevertStore, owner_key
@@ -666,8 +670,7 @@ class RevertManager:
             command = record.revert_args.get("command")
             by_shell = record.revert_tool in SHELL_TOOLS
             if by_shell:
-                where = f"runs in {record.cwd}" if record.cwd else "the directory it ran in was not recorded"
-                detail = f"{MODEL_GIVEN}; {where}"
+                detail = f"{RUNS_IN}{record.cwd}" if record.cwd else CWD_UNKNOWN
             else:
                 detail = json.dumps(record.revert_args, default=str)
             add(ActionKind.COMMAND, str(command) if by_shell and command else record.revert_tool, detail)
@@ -694,8 +697,7 @@ class RevertManager:
             else:
                 manager = environment_manager(self._workspace.root / env, planned_files) if self._workspace else "unknown"
                 if manager not in ("python", "npm"):
-                    whole = "the whole environment, as before the call"
-                    detail = f"{whole}: {detail}" if detail else whole
+                    detail = f"{WHOLE_ENVIRONMENT}: {detail}" if detail else WHOLE_ENVIRONMENT
                 add(ActionKind.RESTORE_ENV, env, detail)
                 actions[-1].environment_manager = manager
         for backup in record.external_backups:
@@ -842,7 +844,7 @@ class RevertManager:
             if any(failed.touches(obj) for obj in planning.objects(record)):
                 failed_objects.update(planning.objects(record))  # Nothing of it ran: older ones wait for all of it.
                 for action in planned.actions:
-                    action.outcome, action.message = EffectOutcome.SKIPPED, "a revert on the same object failed"
+                    action.outcome, action.message = EffectOutcome.SKIPPED, SAME_OBJECT_FAILED
                 continue
             await self._revert_operation(record, planned, approval)
             unfinished = [a for a in planned.actions if a.outcome in (
@@ -871,7 +873,7 @@ class RevertManager:
         cancelled = set(approval.cancelled_actions)
         for action in planned.actions:
             if action.action_id in verified:
-                action.outcome, action.message = EffectOutcome.REVERTED, "manually verified as completed"
+                action.outcome, action.message = EffectOutcome.REVERTED, VERIFIED_BY_HAND
                 record.inflight_commands.remove(action.action_id)
                 await self._checkpoint(record, action)
                 continue
@@ -884,7 +886,7 @@ class RevertManager:
             elif action.kind == ActionKind.COMMAND:
                 if action.action_id in record.inflight_commands:
                     action.outcome = EffectOutcome.UNKNOWN
-                    action.message = "the previous command result is unknown; verify its effect manually"
+                    action.message = PREVIOUS_UNKNOWN
                     continue
                 record.inflight_commands.append(action.action_id)
                 await self._revert_store().put_op(record)
@@ -944,7 +946,7 @@ class RevertManager:
         env = action.target
         manager = action.environment_manager
         if environment_manager(root / env) != manager:
-            return "the environment manager changed after confirmation; plan it again"
+            return MANAGER_CHANGED
         if manager in ("python", "npm"):
             before = {name: old for name, (old, _new) in planning.package_changes(record, env).items()}
             return await asyncio.to_thread(restore_packages, root, env, before, manager=manager,
@@ -980,13 +982,9 @@ class RevertManager:
                 return EffectOutcome.FAILED, blocked
             if not generated:
                 if not record.cwd:
-                    return EffectOutcome.FAILED, (
-                        "the record does not say which directory the call ran in, so its reverse command was not "
-                        "run; run it by hand in that directory")
+                    return EffectOutcome.FAILED, NO_CALL_DIR
                 if not self._sandboxed and not await asyncio.to_thread(Path(record.cwd).is_dir):
-                    return EffectOutcome.FAILED, (
-                        f"the directory the call ran in, {record.cwd}, no longer exists, so its reverse command "
-                        "was not run")
+                    return EffectOutcome.FAILED, CALL_DIR_GONE.format(cwd=record.cwd)
                 args["workdir"] = record.cwd
             elif self._workspace is not None:
                 args.setdefault("workdir", str(self._workspace.root))
@@ -997,13 +995,13 @@ class RevertManager:
         except _CommandNotDispatched as exc:
             return EffectOutcome.FAILED, str(exc)
         except asyncio.TimeoutError:
-            return EffectOutcome.UNKNOWN, (f"{tool_name} did not answer within {_REVERT_TOOL_TIMEOUT_S} seconds; "
-                                           "verify its effect manually")
+            return EffectOutcome.UNKNOWN, NO_ANSWER.format(tool=tool_name, seconds=_REVERT_TOOL_TIMEOUT_S)
         except Exception as exc:  # The tool may already have taken effect.
-            return EffectOutcome.UNKNOWN, f"result unknown; verify manually: {tool_name} raised {type(exc).__name__}: {exc}"[:300]
+            error = f"{type(exc).__name__}: {exc}"
+            return EffectOutcome.UNKNOWN, RESULT_UNKNOWN.format(tool=tool_name, error=error)[:300]
         data = result_data(result)
         if tool_name in SHELL_TOOLS and is_failure(result) and isinstance(data, dict) and data.get("timed_out") is True:
-            return EffectOutcome.UNKNOWN, "the command timed out after starting; verify its effect manually"
+            return EffectOutcome.UNKNOWN, TIMED_OUT
         outcome, message = revert_outcome(tool_name, result, check)
         return {"done": EffectOutcome.REVERTED, "pending": EffectOutcome.PENDING}.get(
             outcome, EffectOutcome.FAILED), message
@@ -1028,7 +1026,7 @@ class RevertManager:
         current = list_global(manager)
         if not changed or current is None or any(current.get(name) != before for name, before in changed.items()):
             return ""
-        return "not run: these packages already have their versions from before the call"
+        return ALREADY_BACK
 
     async def _blocked_command(self, command: str, tool_name: str = SHELL_TOOL) -> str | None:
         """Check a command again before it runs unattended through ``tool_name``, a shell tool."""
@@ -1042,7 +1040,7 @@ class RevertManager:
             from openjiuwen.harness.tools.shell.powershell._security import check_injection
         injection = check_injection(command)
         if injection.blocked:
-            return f"the command was blocked: {injection.reason}"
+            return BLOCKED.format(reason=injection.reason)
         deep_agent = self._rail.deep_agent
         if deep_agent is None:
             return None
@@ -1053,16 +1051,16 @@ class RevertManager:
                         tool_name, {"command": command}, rail.permission_key,
                     )
                     if level == PermissionLevel.DENY:
-                        return f"the command is denied by the permission policy ({rule})"
+                        return DENIED.format(rule=rule)
         except Exception as exc:  # A check that cannot decide does not let the command run unattended.
-            return f"the permission policy could not check the command: {type(exc).__name__}: {exc}"
+            return POLICY_UNCHECKED.format(error=f"{type(exc).__name__}: {exc}")
         if self._command_check is None:
             return None
         try:
             result = self._command_check(deep_agent, command)
             return await result if inspect.isawaitable(result) else result
         except Exception as exc:
-            return f"the host's command check failed: {type(exc).__name__}: {exc}"
+            return HOST_CHECK_FAILED.format(error=f"{type(exc).__name__}: {exc}")
 
     async def _invoke_tool(self, tool_name: str, args: dict) -> object:
         from openjiuwen.core.runner import Runner

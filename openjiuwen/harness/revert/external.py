@@ -26,7 +26,9 @@ from typing import Iterator
 from openjiuwen.harness.revert.manifest import Entry, EntryKind, Manifest
 from openjiuwen.harness.revert.models import EffectOutcome, LaterChange, PathBackup
 from openjiuwen.harness.revert.objects import ObjectStore, hash_stream
-from openjiuwen.harness.revert.reasons import HOLDS_WORKSPACE, IN_STORAGE, TOO_LARGE, TOO_MANY, UNREADABLE
+from openjiuwen.harness.revert.reasons import (
+    BACKUP_MISSING, CANNOT_WRITE, HOLDS_WORKSPACE, IN_STORAGE, TOO_LARGE, TOO_MANY, UNREADABLE,
+)
 from openjiuwen.harness.revert.workspace import WorkspaceSnapshot, changed_paths
 from openjiuwen.core.sys_operation.anchored_directory import anchored_child_directory, anchored_directory
 
@@ -226,6 +228,6 @@ def put_back(backup: PathBackup, objects: ObjectStore) -> tuple[EffectOutcome, s
     if error is None and _same(restored, before):
         return EffectOutcome.REVERTED, ""
     if report.unrecoverable:
-        return EffectOutcome.FAILED, f"the backup of {', '.join(report.unrecoverable[:5])} is missing"
+        return EffectOutcome.FAILED, BACKUP_MISSING.format(paths=", ".join(report.unrecoverable[:5]))
     failed = ", ".join(sorted(set(report.failed))[:5]) or error or str(path)
-    return EffectOutcome.FAILED, f"could not write {failed}; it may need permissions this process lacks, such as sudo"
+    return EffectOutcome.FAILED, CANNOT_WRITE.format(paths=failed)

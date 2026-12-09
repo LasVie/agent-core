@@ -49,6 +49,17 @@ from importlib import metadata
 from pathlib import Path
 
 from openjiuwen.harness.revert.effects import program_name, simple_commands, split_program
+from openjiuwen.harness.revert.reasons import (
+    COMMAND_FAILED,
+    LEFT_DIFFERENT,
+    LEFT_NOT_TARGET,
+    MANAGER_CHANGED,
+    NO_CONDA,
+    NO_CONDA_REVISION,
+    NO_MANAGER,
+    NO_PIP,
+    NOT_AN_ENV,
+)
 
 _RUN_TIMEOUT_S = 600
 _LIST_TIMEOUT_S = 60
@@ -291,7 +302,7 @@ def restore_packages(root: Path, env: str, before: dict[str, str | None], *,
     if left.remove or left.install:
         parts = [f"remove {n}" for n in left.remove] + \
                 [f"install {n}=={shown_version(v)}" for n, v in left.install.items()]
-        return f"the package manager left {env} different from before the call: {', '.join(parts)}"
+        return LEFT_DIFFERENT.format(env=env, parts=", ".join(parts))
     return None
 
 
@@ -413,14 +424,13 @@ def restore_problem(path: Path) -> str | None:
     """Why the environment at ``path`` cannot be restored, known before a revert is confirmed; ``None`` if it can."""
     kind = env_kind(path)
     if kind == "conda":
-        return None if _conda_program() else "neither conda nor mamba is available"
+        return None if _conda_program() else NO_CONDA
     if kind == "python":
-        return None if _python_steps(path, PackageChange(env="")) is not None else \
-            "neither pip in the environment nor uv is available"
+        return None if _python_steps(path, PackageChange(env="")) is not None else NO_PIP
     if kind == "node":
         manager = node_manager(path.parent)
-        return None if shutil.which(manager) else f"{manager} is not available"
-    return "not a recognized environment"
+        return None if shutil.which(manager) else NO_MANAGER.format(manager=manager)
+    return NOT_AN_ENV
 
 
 def restore_environment(root: Path, change: PackageChange, target: Packages | None = None, *,
@@ -440,12 +450,12 @@ def restore_environment(root: Path, change: PackageChange, target: Packages | No
     verify = False
     observed = environment_manager(path)
     if manager is not None and observed != manager:
-        return "the environment manager changed after confirmation; plan it again"
+        return MANAGER_CHANGED
     manager = manager or observed
     if manager == "conda":
         revision = (target or {}).get(CONDA_REVISION, "")
         if not revision.isdigit():
-            return "the record has no conda revision for this environment"
+            return NO_CONDA_REVISION
         verify = True
         steps = [[_conda_program(), "install", "-p", str(path), "--revision", revision, "-y", "-q"]]
     elif manager == "python":
@@ -467,12 +477,12 @@ def restore_environment(root: Path, change: PackageChange, target: Packages | No
     for argv in steps:
         ok, output = _run(argv, cwd=path)
         if not ok:
-            return f"`{shlex.join(argv)}` failed: {output}"
+            return COMMAND_FAILED.format(command=shlex.join(argv), output=output)
     if verify and target is not None:
         left = diff_packages(change.env, list_packages(root / change.env), target)
         if left.remove or left.install:
             parts = [f"remove {n}" for n in left.remove] + [f"install {n}=={v}" for n, v in left.install.items()]
-            return f"`{shlex.join(steps[0])}` left it different from the target: {', '.join(parts)}"
+            return LEFT_NOT_TARGET.format(command=shlex.join(steps[0]), parts=", ".join(parts))
     return None
 
 

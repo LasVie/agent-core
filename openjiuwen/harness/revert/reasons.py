@@ -1,9 +1,10 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Why (part of) an operation cannot be reverted, in English and Chinese.
+"""Why (part of) an operation cannot be reverted, and what a revert action reports, in English and Chinese.
 
-Records, plans and the model's list keep the English text. A confirmation shown to a
-person reads it in their language with :func:`reason_text`. A reason with fields is a
+Records, plans and the model's list keep the English text. A confirmation or result shown
+to a person reads it in their language with :func:`reason_text`; output of a program, such
+as pip's error, stays as the program wrote it. A reason with fields is a
 ``str.format`` template; the modules that give a reason format these constants, so a
 translation always matches the text it translates.
 """
@@ -54,6 +55,33 @@ IN_SANDBOX = "the workspace runs in a sandbox, outside this machine"
 GLOBAL_IN_SANDBOX = ("the call ran in a sandbox, so what it installed, removed or changed there with {managers} "
                      "is not recorded and is not reverted")
 
+# What a revert action reports (``RevertAction.message``) besides a tool's own reply.
+SAME_OBJECT_FAILED = "a revert on the same object failed"
+VERIFIED_BY_HAND = "manually verified as completed"
+PREVIOUS_UNKNOWN = "the previous command result is unknown; verify its effect manually"
+NO_CALL_DIR = ("the record does not say which directory the call ran in, so its reverse command was not run; "
+               "run it by hand in that directory")
+CALL_DIR_GONE = "the directory the call ran in, {cwd}, no longer exists, so its reverse command was not run"
+NO_ANSWER = "{tool} did not answer within {seconds} seconds; verify its effect manually"
+RESULT_UNKNOWN = "result unknown; verify manually: {tool} raised {error}"
+TIMED_OUT = "the command timed out after starting; verify its effect manually"
+ALREADY_BACK = "not run: these packages already have their versions from before the call"
+MANAGER_CHANGED = "the environment manager changed after confirmation; plan it again"
+COMMAND_FAILED = "`{command}` failed: {output}"
+LEFT_DIFFERENT = "the package manager left {env} different from before the call: {parts}"
+LEFT_NOT_TARGET = "`{command}` left it different from the target: {parts}"
+NO_CONDA = "neither conda nor mamba is available"
+NO_PIP = "neither pip in the environment nor uv is available"
+NO_MANAGER = "{manager} is not available"
+NOT_AN_ENV = "not a recognized environment"
+NO_CONDA_REVISION = "the record has no conda revision for this environment"
+BLOCKED = "the command was blocked: {reason}"
+DENIED = "the command is denied by the permission policy ({rule})"
+POLICY_UNCHECKED = "the permission policy could not check the command: {error}"
+HOST_CHECK_FAILED = "the host's command check failed: {error}"
+BACKUP_MISSING = "the backup of {paths} is missing"
+CANNOT_WRITE = "could not write {paths}; it may need permissions this process lacks, such as sudo"
+
 _ZH = {
     PROCESS_UNAVAILABLE: "当前 worker 已没有原进程的所有权凭据",
     UNOBSERVED_SUBTREE: "{path} 内的文件改动无法核对，其内容可能仍有改动",
@@ -89,6 +117,30 @@ _ZH = {
     IN_STORAGE: "路径与撤销存储目录重叠",
     IN_SANDBOX: "工作区位于沙箱内，无法在本机备份",
     GLOBAL_IN_SANDBOX: "调用在沙箱内执行，它用 {managers} 在沙箱里安装、卸载或升级的包没有记录，不会撤销",
+    SAME_OBJECT_FAILED: "同一对象上的撤销失败，未执行",
+    VERIFIED_BY_HAND: "已由人工核实完成",
+    PREVIOUS_UNKNOWN: "上次执行结果未知，请人工核实效果",
+    NO_CALL_DIR: "记录中没有原调用的执行目录，反向命令未执行；请在该目录手动执行",
+    CALL_DIR_GONE: "原调用的执行目录 {cwd} 已不存在，反向命令未执行",
+    NO_ANSWER: "{tool} 在 {seconds} 秒内没有响应，请人工核实效果",
+    RESULT_UNKNOWN: "结果未知，请人工核实：{tool} 抛出 {error}",
+    TIMED_OUT: "命令启动后超时，请人工核实效果",
+    ALREADY_BACK: "未执行：这些包已是调用前的版本",
+    MANAGER_CHANGED: "确认后环境管理器有变化，请重新制定撤销单",
+    COMMAND_FAILED: "`{command}` 执行失败：{output}",
+    LEFT_DIFFERENT: "包管理器执行后 {env} 与调用前不一致：{parts}",
+    LEFT_NOT_TARGET: "`{command}` 执行后与目标不一致：{parts}",
+    NO_CONDA: "没有可用的 conda 或 mamba",
+    NO_PIP: "环境里没有 pip，也没有可用的 uv",
+    NO_MANAGER: "没有可用的 {manager}",
+    NOT_AN_ENV: "无法识别的环境",
+    NO_CONDA_REVISION: "记录中没有该环境的 conda 修订号",
+    BLOCKED: "命令被安全检查拦截：{reason}",
+    DENIED: "命令被权限策略拒绝（{rule}）",
+    POLICY_UNCHECKED: "权限策略无法检查该命令：{error}",
+    HOST_CHECK_FAILED: "宿主的命令检查出错：{error}",
+    BACKUP_MISSING: "{paths} 的备份缺失",
+    CANNOT_WRITE: "无法写入 {paths}，可能需要本进程没有的权限（如 sudo）",
 }
 
 
