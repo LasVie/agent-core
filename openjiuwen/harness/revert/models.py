@@ -185,7 +185,10 @@ class OperationView(BaseModel):
     status: OpStatus
     revertible: bool
     reason: str = ""
-    """Why it cannot be reverted, when ``revertible`` is false; when it is true, what of it stays after a revert."""
+    """Why it cannot be reverted, when ``revertible`` is false; when it is true, what of it stays after a revert.
+    ``reasons`` joined with ``"; "``."""
+    reasons: list[str] = Field(default_factory=list)
+    """The same reasons one by one. A reason may hold ``"; "`` itself, so read these rather than split ``reason``."""
     interrupted: bool = False
     """It stopped before its outcome was recorded, so what it changed is unknown and it is not reverted.
     A call still running also has no outcome, but is not interrupted."""

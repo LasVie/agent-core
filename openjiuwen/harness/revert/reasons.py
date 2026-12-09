@@ -159,15 +159,19 @@ def _pattern(template: str) -> re.Pattern[str]:
     return re.compile("".join(parts), re.DOTALL)
 
 
-_PATTERNS = [(_pattern(en), zh) for en, zh in _ZH.items()]
+_NESTED = {NOT_BACKED_UP: {"error"}, DECLARED_NONE: {"reason"}}
+"""The fields that may hold a reason themselves; the others hold paths, commands or a program's own output."""
+
+_PATTERNS = [(_pattern(en), zh, _NESTED.get(en, set())) for en, zh in _ZH.items()]
 
 
 def reason_text(reason: str, cn: bool) -> str:
     """``reason`` in Chinese when ``cn``; a reason not known here, and the values in one, stay as they are."""
     if not cn:
         return reason
-    for pattern, zh in _PATTERNS:
+    for pattern, zh, nested in _PATTERNS:
         match = pattern.fullmatch(reason)
         if match:  # A field may hold a reason itself, e.g. the error of an unread path.
-            return zh.format(**{name: reason_text(value, cn) for name, value in match.groupdict().items()})
+            return zh.format(**{name: reason_text(value, cn) if name in nested else value
+                                for name, value in match.groupdict().items()})
     return reason

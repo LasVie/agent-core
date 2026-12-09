@@ -532,6 +532,7 @@ class RevertManager:
         return OperationView(
             op_id=record.op_id, round=record.round, tool_name=record.tool_name, args_summary=record.args_summary,
             status=record.status, revertible=not refused and record.reverted_by is None, reason="; ".join(reasons),
+            reasons=reasons,
             interrupted=interrupted,
             reverted_by=record.reverted_by, reverted_partly=record.reverted_partly,
             revert_of=record.revert_of, initiator=record.initiator,
