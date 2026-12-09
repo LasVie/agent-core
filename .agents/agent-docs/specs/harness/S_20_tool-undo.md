@@ -131,6 +131,9 @@ files:
     调用改变已有环境时，记录每个变化的包（`PACKAGE` 改动，键 `<env>::<name>`，值为调用前后的版本）。两种情况都把调用后的完整包列表记在 `packages_after`（不变量 7）。
     虚拟环境和 npm 项目（`environment_manager` 为 `python` 或 `npm`）撤销时只处理这些包：有调用前版本的装回该版本，调用前没有的卸载，已经是调用前状态的跳过，
     其余包一概不动；执行后重读环境核对，不一致则该动作记 `FAILED`。所以之后独立安装的其他包既不被连带（见 5），也不被卸载。
+    shell 调用的 `pip install`（含 `python -m pip`、`uv pip`）带的包源选项（`--no-index`、`--index-url`、`--extra-index-url`、`--find-links`、`--trusted-host`）
+    记在 `OperationRecord.install_sources`，本地 `--find-links` 按调用的执行目录（不变量 20，含命令里装包前的 `cd`）转为绝对路径，目录未知时不记；
+    虚拟环境重装旧版本时原样带上（`dependencies.pip_source_options`）。requirements 文件、pip 配置和环境变量里的来源不读取。
     pnpm/yarn 项目只能按锁文件、conda 环境只能按修订号整体恢复。之后改过同一锁文件（工作区路径）或同一修订号（键 `<env>::`）的调用会被连带，
     列在撤销单上。npm 不带 `--no-save` 安装时会改 `package.json` 与 `package-lock.json`，两次安装因此按文件相关，同样被连带。
 15. **调用创建的目录整个删除；只有撤不回的效果算留下**：删除调用创建的目录时连同里面的一切（扫描不到的依赖目录、构建产物、人后来放进去的文件）
@@ -180,7 +183,7 @@ files:
     命令里包管理器前有 `sudo`/`doas` 时，生成的每一步前加 `sudo -n `。任一侧列表读不了时，该管理器不生成命令，
     `generated_cannot` 记 `the <管理器> global package list could not be read <before|after> the call, …`，操作照常列出（不变量 6 的例外适用）。
     pip 按命令实际会找到的程序判断（`shutil.which`，以绝对路径给出的按该路径；相对路径不算全局）：它在工作区内的虚拟环境（上两级有 `pyvenv.cfg`）里时不算全局，
-    否则用找到的完整路径列表和撤销。不看 agent 进程的 `VIRTUAL_ENV`。列包时没有路径的程序名先用 `shutil.which` 解析（Windows 上是 `npm.cmd` 这类文件）。
+    否则用找到的完整路径列表和撤销，重装旧版本时带上 `install_sources`（不变量 14）。不看 agent 进程的 `VIRTUAL_ENV`。列包时没有路径的程序名先用 `shutil.which` 解析（Windows 上是 `npm.cmd` 这类文件）。
     沙箱中的调用不读本机的列表，`generated_cannot` 记 `GLOBAL_IN_SANDBOX`（`the call ran in a sandbox, so what it installed, removed or changed there with <管理器> is not recorded and is not reverted`）。
 
 22. 人工确认与新一轮进入同一会话锁。人工撤销执行期间，新消息和定时轮次等到恢复完成再开始。模型可在自己的轮次内发起撤销。
