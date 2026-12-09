@@ -272,18 +272,19 @@ def _undo(env: str, current: Packages, before: dict[str, str | None]) -> Package
 
 
 def restore_packages(root: Path, env: str, before: dict[str, str | None], *,
-                     manager: str | None = None) -> str | None:
+                     manager: str | None = None, sources: list[str] | None = None) -> str | None:
     """Put back the packages one call changed; return an error, or ``None``.
 
     ``before`` maps each package the call changed to its version before the call,
     ``None`` when it was not installed. Other packages are not touched, and a
-    package already as it was is left alone. For Python or npm environments.
+    package already as it was is left alone. For Python or npm environments;
+    ``sources`` are pip options naming where the call took its packages from.
     """
     path = root / env
     change = _undo(env, list_packages(path), before)
     if not (change.remove or change.install):
         return None
-    error = restore_environment(root, change, manager=manager)
+    error = restore_environment(root, change, manager=manager, sources=sources)
     if error:
         return error
     left = _undo(env, list_packages(path), before)
@@ -294,8 +295,11 @@ def restore_packages(root: Path, env: str, before: dict[str, str | None], *,
     return None
 
 
-def _python_steps(path: Path, change: PackageChange) -> list[list[str]] | None:
-    """pip commands for a virtual environment: its own pip, else ``uv pip`` aimed at it."""
+def _python_steps(path: Path, change: PackageChange, sources: list[str] | None = None) -> list[list[str]] | None:
+    """pip commands for a virtual environment: its own pip, else ``uv pip`` aimed at it.
+
+    ``sources``, such as ``--no-index --find-links DIR``, go with the install.
+    """
     python = path / "bin" / "python"
     if not python.exists():
         python = path / "Scripts" / "python.exe"
@@ -311,7 +315,71 @@ def _python_steps(path: Path, change: PackageChange) -> list[list[str]] | None:
         install = [uv, "pip", "install", "--python", str(python)]
     else:
         return None
-    return ([[*remove, *change.remove]] if change.remove else []) + ([[*install, *installs]] if installs else [])
+    return ([[*remove, *change.remove]] if change.remove else []) + \
+        ([[*install, *(sources or []), *installs]] if installs else [])
+
+
+_SOURCE_OPTIONS = {"-i": "--index-url", "--index-url": "--index-url", "--extra-index-url": "--extra-index-url",
+                   "-f": "--find-links", "--find-links": "--find-links", "--trusted-host": "--trusted-host"}
+"""Options of ``pip install`` (and ``uv pip install``) naming where packages come from, by their long names."""
+
+
+def _pip_install_args(program: str, args: list[str]) -> list[str] | None:
+    """The arguments after ``install`` of a ``pip install``, ``python -m pip install`` or ``uv pip install``."""
+    if program.startswith("python") and args[:2] == ["-m", "pip"]:
+        args = args[2:]
+    elif program == "uv" and args[:1] == ["pip"]:
+        args = args[1:]
+    elif program not in ("pip", "pip3"):
+        return None
+    return args[1:] if args[:1] == ["install"] else None
+
+
+def pip_source_options(command: str, cwd: Path | None) -> list[str]:
+    """Where a shell command's ``pip install`` took packages from, as options to pass again.
+
+    ``--no-index``, ``--index-url``, ``--extra-index-url``, ``--find-links`` and ``--trusted-host``,
+    written apart or with ``=``. A local ``--find-links`` is made absolute against ``cwd``, the
+    directory the command ran in, followed through a ``cd`` before the install; it is left out when
+    that directory is unknown. Sources in a requirements file or pip's configuration are not seen.
+    """
+    found: list[tuple[str, ...]] = []
+    for argv in simple_commands(command):
+        program, args = split_program(argv)
+        if program == "cd":
+            target = os.path.expanduser(args[0]) if len(args) == 1 and args[0] != "-" else None
+            if target is None or (cwd is None and not os.path.isabs(target)):
+                cwd = None
+            else:
+                cwd = Path(os.path.normpath(cwd / target if cwd is not None else target))
+            continue
+        install = _pip_install_args(program, args)
+        index = 0
+        while install is not None and index < len(install):
+            word, value = install[index], None
+            index += 1
+            if word == "--no-index":
+                entry: tuple[str, ...] = (word,)
+            else:
+                if "=" in word and word.split("=", 1)[0] in _SOURCE_OPTIONS:
+                    word, value = word.split("=", 1)
+                elif word in _SOURCE_OPTIONS:
+                    value = install[index] if index < len(install) else None
+                    index += 1
+                elif word[:2] in ("-f", "-i") and len(word) > 2:
+                    word, value = word[:2], word[2:]
+                if word not in _SOURCE_OPTIONS or not value:
+                    continue
+                option = _SOURCE_OPTIONS[word]
+                if option == "--find-links" and "://" not in value:
+                    local = Path(os.path.expanduser(value))
+                    if not local.is_absolute() and cwd is None:
+                        continue
+                    value = os.path.normpath(local if local.is_absolute() else cwd / local)
+                entry = (option, value)
+            if entry not in found:
+                found.append(entry)
+    return [word for entry in found for word in entry]
 
 
 NODE_LOCKFILES = {"package-lock.json": "npm", "pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn"}
@@ -356,13 +424,14 @@ def restore_problem(path: Path) -> str | None:
 
 
 def restore_environment(root: Path, change: PackageChange, target: Packages | None = None, *,
-                        manager: str | None = None) -> str | None:
+                        manager: str | None = None, sources: list[str] | None = None) -> str | None:
     """Make one environment hold its target list again; return an error, or ``None``.
 
     An npm project and a virtual environment are changed by the list. A pnpm or
     yarn project is installed from its lockfile, which the caller has put back to
     the target's, and a conda environment goes back to the target's revision;
-    ``target`` is then compared with what is installed.
+    ``target`` is then compared with what is installed. ``sources`` are pip options for a
+    virtual environment's install.
     """
     path = root / change.env
     problem = restore_problem(path)
@@ -380,7 +449,7 @@ def restore_environment(root: Path, change: PackageChange, target: Packages | No
         verify = True
         steps = [[_conda_program(), "install", "-p", str(path), "--revision", revision, "-y", "-q"]]
     elif manager == "python":
-        steps = _python_steps(path, change) or []
+        steps = _python_steps(path, change, sources) or []
     else:
         project = path.parent
         program = shutil.which(manager)
@@ -623,19 +692,21 @@ def _conda_revert(prefix: str, before: Packages, after: Packages) -> tuple[str |
     return shlex.join([program, "install", "-p", prefix, "--revision", before[CONDA_REVISION], "-y"]), []
 
 
-def global_revert(manager: str, before: Packages, after: Packages, *, sudo: bool = False) -> tuple[str | None, list[str]]:
+def global_revert(manager: str, before: Packages, after: Packages, *, sudo: bool = False,
+                  sources: list[str] | None = None) -> tuple[str | None, list[str]]:
     """A shell command reversing what changed between ``before`` and ``after``, and what it cannot reverse.
 
     With ``sudo``, as when the call installed through ``sudo``, each step runs through ``sudo -n``: it fails
-    rather than waits when it needs a password.
+    rather than waits when it needs a password. ``sources`` go with a pip install of the old versions.
     """
-    command, cannot = _global_revert(manager, before, after)
+    command, cannot = _global_revert(manager, before, after, sources or [])
     if command and sudo:
         command = " && ".join(f"sudo -n {step}" for step in command.split(" && "))
     return command, cannot
 
 
-def _global_revert(manager: str, before: Packages, after: Packages) -> tuple[str | None, list[str]]:
+def _global_revert(manager: str, before: Packages, after: Packages,
+                   sources: list[str]) -> tuple[str | None, list[str]]:
     if manager.startswith("conda:"):
         return _conda_revert(manager[len("conda:"):], before, after)
     added = sorted(set(after) - set(before))
@@ -666,5 +737,6 @@ def _global_revert(manager: str, before: Packages, after: Packages) -> tuple[str
         if added:
             steps.append(shlex.join([*program, "uninstall", "-y", *added]))
         if removed or changed:
-            steps.append(shlex.join([*program, "install", *(f"{n}=={before[n]}" for n in removed + changed)]))
+            steps.append(shlex.join([*program, "install", *sources,
+                                     *(f"{n}=={before[n]}" for n in removed + changed)]))
     return (" && ".join(steps) or None), cannot

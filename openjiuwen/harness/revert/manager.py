@@ -53,6 +53,7 @@ from openjiuwen.harness.revert.dependencies import (
     global_revert,
     list_global,
     list_packages,
+    pip_source_options,
     resolve_global,
     restore_environment,
     restore_packages,
@@ -946,7 +947,8 @@ class RevertManager:
             return "the environment manager changed after confirmation; plan it again"
         if manager in ("python", "npm"):
             before = {name: old for name, (old, _new) in planning.package_changes(record, env).items()}
-            return await asyncio.to_thread(restore_packages, root, env, before, manager=manager)
+            return await asyncio.to_thread(restore_packages, root, env, before, manager=manager,
+                                           sources=record.install_sources)
         target = record.packages_before[env] or {}
         current = await asyncio.to_thread(list_packages, root / env)
         diff = diff_packages(env, current, target)
@@ -1407,6 +1409,8 @@ class RevertManager:
             call_dir = _call_cwd(args, sandboxed=self._sandboxed) if per_call else None
             if per_call:  # Where the command runs: its reverse command runs there too.
                 record.cwd = str(call_dir) if call_dir is not None else None
+            if record.tool_name in SHELL_TOOLS:  # Reinstalling an old version looks where the call did.
+                record.install_sources = pip_source_options(str(args.get("command") or ""), call_dir)
             cwd = call_dir or (self._workspace.root if self._workspace is not None else Path.cwd())
         if declared:
             record.external_backups = await self._back_up(declared, cwd)
@@ -1458,7 +1462,8 @@ class RevertManager:
                 unread = LIST_UNREAD_BEFORE if old_global is None else LIST_UNREAD_AFTER
                 record.generated_cannot.append(unread.format(manager=manager))
                 continue
-            command, cannot = global_revert(manager, old_global, new_global, sudo=manager in before.global_sudo)
+            command, cannot = global_revert(manager, old_global, new_global, sudo=manager in before.global_sudo,
+                                            sources=record.install_sources if manager.startswith("pip:") else None)
             if command:
                 record.generated_revert.append(command)
                 record.generated_managers.append(manager)

@@ -127,6 +127,10 @@ class OperationRecord(BaseModel):
     """For a shell or code call: the directory it ran in, absolute. Its reverse command runs there too.
     ``None`` when that is unknown (an older record, or a ``workdir`` that was not a directory as given);
     then, as when the directory is gone, the reverse command is not run."""
+    install_sources: list[str] = Field(default_factory=list)
+    """For a shell call that ran ``pip install``: the options saying where packages came from, such as
+    ``--no-index --find-links /abs/wheels``, a local path made absolute. Reinstalling an old version
+    passes them again, so a package that only that source has can come back."""
     generated_revert: list[str] = Field(default_factory=list)
     """Shell commands built from global package lists before and after the call."""
     generated_managers: list[str] = Field(default_factory=list)
