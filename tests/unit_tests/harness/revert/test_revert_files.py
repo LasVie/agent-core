@@ -305,8 +305,9 @@ async def test_a_call_interrupted_by_a_restart_is_listed_but_not_reverted(tmp_pa
         running = (await ops(um))[stuck]
         assert not running.interrupted and "still running" in running.reason, "a running call is not interrupted"
 
-        # The worker dies here: nothing more is stored for #2, and the system drops its hold on the workspace.
-        um.release_session("s1")
+        # The worker dies here: nothing more is stored for #2, and the system drops its hold on the workspace
+        # (release_session refuses while the round runs).
+        um._workspace_lock.release()
         fresh = manager(tmp_path, kv_store=kv)
         with scripted(model(create_tool_call_response(LIST_TOOL, "{}", tool_call_id="l1"))) as fresh_llm:
             await run(agent(ws, fresh), "hello again", "s1")

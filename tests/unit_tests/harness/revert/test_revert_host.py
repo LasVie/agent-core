@@ -3,6 +3,9 @@
 """What a host relies on: ``attach`` keeps the rails on the session's agent; one session per workspace per process."""
 from __future__ import annotations
 
+import asyncio
+import os
+
 import pytest
 
 from openjiuwen.harness.revert import RevertEventKind, RevertStatus
@@ -69,3 +72,26 @@ async def test_a_second_manager_in_the_process_does_not_record_the_same_workspac
     with scripted(model(bash("printf 3 > three.txt", "c3"))):
         await run(agent(ws, second), "third", "s2")
     assert [op.files for r in await second.list_rounds("s2") for op in r.operations] == [["three.txt"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="the shell command is POSIX")
+async def test_a_release_while_the_round_runs_keeps_the_workspace(tmp_path, runner):
+    """A host may release when it turns down a stale confirmation mid-round
+    (B_20261209_1025_revert-release-during-round): the round still runs there, so the workspace stays held."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    first, second = manager(tmp_path), manager(tmp_path)
+    wait = "printf A > a.txt && for i in $(seq 200); do [ -f go ] && break; sleep 0.05; done"
+    with scripted(model(bash(wait, "a1"), bash("printf B > b.txt", "b1"))):
+        holder = asyncio.create_task(run(agent(ws, first), "write a", "s1"))
+        for _ in range(500):
+            if (ws / "a.txt").exists():
+                break
+            await asyncio.sleep(0.02)
+        assert not first.release_session("s1"), "its round still runs"
+        await run(agent(ws, second), "write b", "s2")
+        (ws / "go").touch()
+        await holder
+    assert await second.list_rounds("s2") == [], "the other session did not take the workspace"
+    assert first.release_session("s1"), "between rounds it lets go"
