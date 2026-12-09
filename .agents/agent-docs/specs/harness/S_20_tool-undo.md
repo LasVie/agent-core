@@ -116,6 +116,11 @@ files:
     它的改动照常列出，但扫描看到的一切（工作区路径、依赖环境、全局包命令、外部路径）都不生成动作，直接选中时按不变量 6 拒绝，
     被更早的操作连带时也不执行；它自己的反向命令和后台进程照常撤销。例：A 执行 `printf A > a.txt && sleep 7` 期间 B 新建 `b.txt`，
     A 的这次调用列出 `a.txt`、`b.txt` 但不可撤销，原因为「执行期间同一工作区的另一个会话也在运行工具…」；两个文件都留下。
+    撤销更早的调用时同样保住这些路径（`planning.protected`）：更早调用的删除、写回、环境和外部路径动作，目标处或目标下面有之后某次
+    `unattributed` 调用看到、现在仍在的对象时，该动作不执行，blockers 记 `OTHER_SESSION_INSIDE`（`<路径> is left as it is: …`），
+    操作照常可选、结果部分完成（不变量 6 的例外适用）；没有别的可撤部分时直接选中被拒绝。权限恢复（`MODE`）、命令和停止进程不受影响。
+    例：#1 `mkdir reports`；#2 写 `reports/a.txt` 期间 B 写 `reports/b.txt`。撤销 #1 不删 `reports`，两个文件都留下；
+    人删掉这两个文件后，再撤销 #1 照常删除 `reports`（之后放进去的其他文件按不变量 7 提示后一并删除）。
     别的进程、没有接入撤销的会话、人和后台进程的改动仍然算进当时正在执行的调用。
 11. **存储在工作区外，只给本用户**：`storage_dir`（缺省值同样解析链接）位于工作区内时绑定失败（`check_workspace`）。
     副本是改前文件的完整内容，可能是密钥：撤销建的目录为 0700（`objects.make_private_dir`，缺的上级目录也一样），
@@ -150,6 +155,7 @@ files:
     列在撤销单上。npm 不带 `--no-save` 安装时会改 `package.json` 与 `package-lock.json`，两次安装因此按文件相关，同样被连带。
 15. **调用创建的目录整个删除；只有撤不回的效果算留下**：删除调用创建的目录时连同里面的一切（扫描不到的依赖目录、构建产物、人后来放进去的文件）
     一起删除，`kept_dirs`（智能体记忆）及通往它的目录除外（`WorkspaceSnapshot._remove`）。
+    目录里有另一个会话同时运行期间出现的路径时整个不删（不变量 10）。
     已撤销的操作有 blockers（撤不回的部分仍然有效）时 `PlannedOperation.partial` 为真，记录的 `reverted_partly` 为真（清单 `OperationView.reverted_partly`）。
     撤销单只有在每个操作都已撤销且没有 `partial` 时才是 `COMPLETED`、发 `REVERT_APPLIED`；否则是 `PARTIAL`、发 `REVERT_PARTIAL`。
     动作 `FAILED`、`CANCELLED`、`SKIPPED`、`PENDING`（已提交待回执）或 `UNKNOWN`（结果未知）都会让整单部分完成。成功恢复可撤部分、仍有阻塞的操作也使整单部分完成。已提示并按确认覆盖的人为改动可计为成功。
