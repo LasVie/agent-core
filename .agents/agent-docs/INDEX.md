@@ -778,6 +778,7 @@ generated: true
 | [B_20261209_0251_revert-cleanup-and-serial-tool](bugfix/harness/B_20261209_0251_revert-cleanup-and-serial-tool.md) | B | 撤销工具可与同一步其他调用并行；撤销模块的死代码与文档遗漏 | Song Haoran | [D-20261129-1937-tool-undo](designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261209_0940_revert-install-sources](bugfix/harness/B_20261209_0940_revert-install-sources.md) | B | 撤销重装旧版本时没有沿用原调用的包源 | Song Haoran | [D-20261129-1937-tool-undo](designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261209_0946_revert-action-text-in-chinese](bugfix/harness/B_20261209_0946_revert-action-text-in-chinese.md) | B | 中文撤销结果里动作说明和结果消息仍是英文 | Song Haoran | [D-20261129-1937-tool-undo](designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261209_0954_revert-other-session-calls](bugfix/harness/B_20261209_0954_revert-other-session-calls.md) | B | 共用工作区时另一个会话的文件被算进本次调用并被撤销删除 | Song Haoran | [D-20261129-1937-tool-undo](designs/active/D-20261129-1937-tool-undo/design.md) |
 | [S_01_public-api-and-construction](specs/harness/S_01_public-api-and-construction.md) | S | S_01 公开 API 表面与构造流 | yangzequ | — |
 | [S_02_deep-agent-architecture](specs/harness/S_02_deep-agent-architecture.md) | S | S_02 DeepAgent 架构 | yangzequ | — |
 | [S_03_task-loop](specs/harness/S_03_task-loop.md) | S | S_03 TaskLoop 事件体系 | yangzequ | — |

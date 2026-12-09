@@ -335,6 +335,7 @@ generated: true
 | [B_20261209_0251_revert-cleanup-and-serial-tool](harness/B_20261209_0251_revert-cleanup-and-serial-tool.md) | B | 撤销工具可与同一步其他调用并行；撤销模块的死代码与文档遗漏 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261209_0940_revert-install-sources](harness/B_20261209_0940_revert-install-sources.md) | B | 撤销重装旧版本时没有沿用原调用的包源 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261209_0946_revert-action-text-in-chinese](harness/B_20261209_0946_revert-action-text-in-chinese.md) | B | 中文撤销结果里动作说明和结果消息仍是英文 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261209_0954_revert-other-session-calls](harness/B_20261209_0954_revert-other-session-calls.md) | B | 共用工作区时另一个会话的文件被算进本次调用并被撤销删除 | Song Haoran | [D-20261129-1937-tool-undo](../designs/active/D-20261129-1937-tool-undo/design.md) |
 
 <a id="module-harness-moa"></a>
 

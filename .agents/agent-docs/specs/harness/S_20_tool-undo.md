@@ -109,6 +109,13 @@ files:
     （`portalocker`：POSIX 为 `flock`，Windows 为 `LockFileEx`）；`storage_dir` 不同的管理器互相看不到对方的锁。
     锁文件打不开或加锁出错时与被占用同样处理（本轮照常运行、不记录），原因写 `the workspace lock file <路径> could not be opened|locked: …`。人工确认也必须先取得同一把锁，执行中持有，完成后由宿主释放。旧单失效或动作选项无效时，只释放本次确认刚取得的锁；保留会话原有的锁。
     之前被占用的会话在下一次成功接纳时发 `AVAILABLE`。宿主只清除临时占用，目录变更等永久原因单独保存。
+    不记录的会话仍在工作区里运行工具：它每次会写的调用（与记录时同样判断）运行期间在这把锁上计数（`WorkspaceLock.other_call_started/ended`，
+    计数只在本进程内），轮结束时把被取消、没走到调用后回调的调用一并结束。持锁会话的调用在第一次扫描前和调用后扫描结束时各取一次计数，
+    开始时有别的调用在跑，或期间有别的调用开始（`lock.overlapped`），这次调用记为 `unattributed`，`generated_cannot` 记 `OTHER_SESSION_CALLS`：
+    它的改动照常列出，但扫描看到的一切（工作区路径、依赖环境、全局包命令、外部路径）都不生成动作，直接选中时按不变量 6 拒绝，
+    被更早的操作连带时也不执行；它自己的反向命令和后台进程照常撤销。例：A 执行 `printf A > a.txt && sleep 7` 期间 B 新建 `b.txt`，
+    A 的这次调用列出 `a.txt`、`b.txt` 但不可撤销，原因为「执行期间同一工作区的另一个会话也在运行工具…」；两个文件都留下。
+    别的进程、没有接入撤销的会话、人和后台进程的改动仍然算进当时正在执行的调用。
 11. **存储在工作区外，只给本用户**：`storage_dir`（缺省值同样解析链接）位于工作区内时绑定失败（`check_workspace`）。
     副本是改前文件的完整内容，可能是密钥：撤销建的目录为 0700（`objects.make_private_dir`，缺的上级目录也一样），
     `objects/` 与 `locks/` 已存在时也改为 0700，副本为 0400，`revert.db` 为 0600。宿主给的、已经存在的 `storage_dir` 不改权限。
@@ -297,7 +304,7 @@ files:
 
 | 数据 | 键 / 位置 | 说明 |
 |---|---|---|
-| `OperationRecord` | `revert:<所属会话键>:session:<Core 会话键>:op:<12 位号>`，序号 `revert:<所属会话键>:session:<Core 会话键>:op_seq` | `changes`、`revert_tool`/`revert_args`/`revert_check`（不变量 18）、`cwd`（不变量 20）、`generated_revert`/`generated_managers`/`generated_cannot`（不变量 21、28、29）、`packages_before`/`packages_after`（不变量 14、7）、`external_backups`、`workspace_key`、`pid`/`ownership_receipt`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为已中断、结果未知（不变量 13） |
+| `OperationRecord` | `revert:<所属会话键>:session:<Core 会话键>:op:<12 位号>`，序号 `revert:<所属会话键>:session:<Core 会话键>:op_seq` | `changes`、`revert_tool`/`revert_args`/`revert_check`（不变量 18）、`cwd`（不变量 20）、`install_sources`（不变量 14）、`unattributed`（不变量 10）、`generated_revert`/`generated_managers`/`generated_cannot`（不变量 21、28、29）、`packages_before`/`packages_after`（不变量 14、7）、`external_backups`、`workspace_key`、`pid`/`ownership_receipt`、`revert_of`、`initiator`、`reverted_by`；`status` 为 `INTENDED` 且不在本进程执行中时视为已中断、结果未知（不变量 13） |
 | `Change` | 内嵌 | `PATH`（值为清单条目列表 `[kind, digest, size, mtime_ns, ino, mode, link, ctime_ns]`，旧记录没有 `ctime_ns`；比较软链接时不看权限位）、`PACKAGE`、`ENVIRONMENT`（`"present"`/`None`）、`GLOBAL`（`<manager>::<name>`）、`EXTERNAL`、`PROCESS` |
 | 声明（`effects.py`） | `DeclarationTable.for_call` 计算，不存储 | `CallDeclaration(declaration, detail, tracked, gap)`：`detail` 是选这条声明的原因，`gap` 是可选但撤不全的缺口（不变量 28）；`EffectDeclaration` 含 `category`、`revert_tool`/`revert_args`/`revert_constants`、`revert_check` |
 | `PathBackup` | 内嵌于 `OperationRecord.external_backups` | `path`；`before`（调用前的条目，`None` 为不存在）与 `error`（调用前没备份的原因）；`after`/`after_taken`（调用后的条目）与 `after_error`（调用后没读回的原因，不变量 16） |
