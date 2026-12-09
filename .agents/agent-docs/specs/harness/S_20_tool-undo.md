@@ -267,6 +267,10 @@ files:
 
 阻碍原因的英文原句是 `reasons.py` 中的模板常量，产生原因的模块直接使用这些常量。`reasons.reason_text` 按同一份模板匹配并译成中文，
 字段本身也是原因时逐层翻译（例：`NOT_BACKED_UP` 的 `{error}` 是 `TOO_LARGE`）；匹配不上的原句原样显示。
+撤销动作自己写的结果说明（`RevertAction.message`，如 `COMMAND_FAILED`、`CALL_DIR_GONE`、`DENIED`）也是这里的常量，同样用 `reason_text` 翻译；
+工具和程序自己的输出（如 pip 的报错、撤销工具的回复）不翻译。动作的 `detail` 用 `presentation.detail_text` 显示：模型给的命令写来源与执行目录
+（`模型给出；在 /work/inventory 执行`），包清单生成的命令写 `按包清单生成`，恢复环境写包的变化（`foo 1.1 → 1.0，卸载 bar 2.0`）；
+命令、路径、包名、版本、撤销工具参数和权限变化原样保留。记录与撤销单里始终存英文，宿主在中文界面显示前转换。
 
 `model_tool` 为真时 `RevertRail.init` 注册两个工具（卸载时按卡片身份移除）：
 
