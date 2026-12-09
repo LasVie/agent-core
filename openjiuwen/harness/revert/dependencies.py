@@ -335,26 +335,76 @@ _SOURCE_OPTIONS = {"-i": "--index-url", "--index-url": "--index-url", "--extra-i
 """Options of ``pip install`` (and ``uv pip install``) naming where packages come from, by their long names."""
 
 
-def _pip_install_args(program: str, args: list[str]) -> list[str] | None:
-    """The arguments after ``install`` of a ``pip install``, ``python -m pip install`` or ``uv pip install``."""
-    if program.startswith("python") and args[:2] == ["-m", "pip"]:
-        args = args[2:]
-    elif program == "uv" and args[:1] == ["pip"]:
-        args = args[1:]
-    elif program not in ("pip", "pip3"):
-        return None
-    return args[1:] if args[:1] == ["install"] else None
+_PYTHON_VALUE_OPTIONS = frozenset({"-X", "-W", "--check-hash-based-pycs"})
+_PIP_VALUE_OPTIONS = frozenset({"--python", "--log", "--keyring-provider", "--proxy", "--retries", "--timeout",
+                                "--exists-action", "--trusted-host", "--cert", "--client-cert", "--cache-dir",
+                                "--use-feature", "--use-deprecated", "--resume-retries"})
+_UV_VALUE_OPTIONS = frozenset({"--cache-dir", "--color", "--python-preference", "--config-file", "--directory",
+                               "--project", "--allow-insecure-host"})
+"""The options that take a value before the command word of python, pip and uv."""
 
 
-def pip_source_options(command: str, cwd: Path | None) -> list[str]:
-    """Where a shell command's ``pip install`` took packages from, as options to pass again.
+def _options(args: list[str], takes_value: frozenset[str]) -> tuple[list[str], list[str]]:
+    """``args`` split before the first word that is not an option: the options, and that word with the rest."""
+    index = 0
+    while index < len(args) and args[index].startswith("-") and args[index] != "-":
+        index += 2 if args[index] in takes_value else 1
+    return args[:index], args[index:]
+
+
+def _pip_argv(program: str, args: list[str]) -> tuple[list[str], list[str]] | None:
+    """A ``pip``, ``python -m pip`` or ``uv pip`` command: its general options, and its command word with the rest.
+
+    The options of python, pip and uv before their command words are skipped as they read them, e.g.
+    ``python -I -m pip -q install foo`` gives ``(["-q"], ["install", "foo"])``. ``None`` for another command.
+    """
+    if program.startswith("python"):
+        index = 0  # Python's options end at -m or -c, which take the rest.
+        while index < len(args) and args[index].startswith("-") and args[index] not in ("-", "-m", "-c"):
+            index += 2 if args[index] in _PYTHON_VALUE_OPTIONS else 1
+        return _options(args[index + 2:], _PIP_VALUE_OPTIONS) if args[index:index + 2] == ["-m", "pip"] else None
+    if program == "uv":
+        _, rest = _options(args, _UV_VALUE_OPTIONS)
+        return _options(rest[1:], _UV_VALUE_OPTIONS | _PIP_VALUE_OPTIONS) if rest[:1] == ["pip"] else None
+    return _options(args, _PIP_VALUE_OPTIONS) if program in ("pip", "pip3") else None
+
+
+def _pip_target(program: str, written: str, words: list[str], cwd: Path | None) -> str | None:
+    """Where a pip run installs, as :func:`pip_sources` keys it: the interpreter given with ``--python`` (uv
+    also ``-p``), else the program as written; a path made absolute against ``cwd``, a bare name as it is.
+    ``uv pip`` without ``--python`` is ``uv``. ``None`` for a relative path in an unknown directory."""
+    named = ("--python", "-p") if program == "uv" else ("--python",)
+    python = None
+    for index, word in enumerate(words):
+        if word in named and index + 1 < len(words):
+            python = words[index + 1]
+            break
+        if word.startswith("--python="):
+            python = word[len("--python="):]
+            break
+    if python is not None:
+        written = python
+    elif program == "uv":
+        return "uv"
+    elif "/" not in written and "\\" not in written:
+        return program  # Named as global_managers names it.
+    if "/" not in written and "\\" not in written:
+        return written  # An interpreter found on the path, such as python3.11.
+    if os.path.isabs(written):
+        return written  # As written: a global pip is named so too (``global_managers``).
+    return os.path.normpath(cwd / written) if cwd is not None else None
+
+
+def pip_sources(command: str, cwd: Path | None) -> dict[str, list[str]]:
+    """Where each ``pip install`` of a shell command took packages from, as options to pass again, by where it
+    installed (:func:`_pip_target`; a run without such options maps to ``[]``).
 
     ``--no-index``, ``--index-url``, ``--extra-index-url``, ``--find-links`` and ``--trusted-host``,
     written apart or with ``=``. A local ``--find-links`` is made absolute against ``cwd``, the
     directory the command ran in, followed through a ``cd`` before the install; it is left out when
     that directory is unknown. Sources in a requirements file or pip's configuration are not seen.
     """
-    found: list[tuple[str, ...]] = []
+    found: dict[str, list[tuple[str, ...]]] = {}
     for argv in simple_commands(command):
         program, args = split_program(argv)
         if program == "cd":
@@ -364,10 +414,17 @@ def pip_source_options(command: str, cwd: Path | None) -> list[str]:
             else:
                 cwd = Path(os.path.normpath(cwd / target if cwd is not None else target))
             continue
-        install = _pip_install_args(program, args)
+        parsed = _pip_argv(program, args)
+        if parsed is None or parsed[1][:1] != ["install"]:
+            continue
+        words = parsed[0] + parsed[1][1:]
+        target = _pip_target(program, argv[len(argv) - len(args) - 1], words, cwd)
+        if target is None:
+            continue
+        entries = found.setdefault(target, [])
         index = 0
-        while install is not None and index < len(install):
-            word, value = install[index], None
+        while index < len(words):
+            word, value = words[index], None
             index += 1
             if word == "--no-index":
                 entry: tuple[str, ...] = (word,)
@@ -375,7 +432,7 @@ def pip_source_options(command: str, cwd: Path | None) -> list[str]:
                 if "=" in word and word.split("=", 1)[0] in _SOURCE_OPTIONS:
                     word, value = word.split("=", 1)
                 elif word in _SOURCE_OPTIONS:
-                    value = install[index] if index < len(install) else None
+                    value = words[index] if index < len(words) else None
                     index += 1
                 elif word[:2] in ("-f", "-i") and len(word) > 2:
                     word, value = word[:2], word[2:]
@@ -388,9 +445,46 @@ def pip_source_options(command: str, cwd: Path | None) -> list[str]:
                         continue
                     value = os.path.normpath(local if local.is_absolute() else cwd / local)
                 entry = (option, value)
-            if entry not in found:
-                found.append(entry)
-    return [word for entry in found for word in entry]
+            if entry not in entries:
+                entries.append(entry)
+    return {target: [word for entry in entries for word in entry] for target, entries in found.items()}
+
+
+def _merged(lists: list[list[str]]) -> list[str]:
+    seen: set[tuple[str, ...]] = set()
+    merged: list[str] = []
+    for words in lists:
+        index = 0
+        while index < len(words):
+            entry = tuple(words[index:index + (1 if words[index] == "--no-index" else 2)])
+            index += len(entry)
+            if entry not in seen:
+                seen.add(entry)
+                merged.extend(entry)
+    return merged
+
+
+def env_sources(sources: dict[str, list[str]], env: Path) -> list[str]:
+    """The sources of the pip runs that installed into the environment at ``env``, named by a path inside it.
+
+    Without such a run, those of the runs named by program alone, such as ``pip install`` with the
+    environment activated, or ``uv pip install`` in its project.
+    """
+    real = Path(os.path.realpath(env))
+
+    def inside(key: str) -> bool:  # A venv's python may link to the base one: its directory is the venv's.
+        return (Path(os.path.normpath(key)).is_relative_to(os.path.normpath(env))
+                or Path(os.path.realpath(os.path.dirname(key))).is_relative_to(real))
+
+    paths = [key for key in sources if os.path.isabs(key)]
+    chosen = [key for key in paths if inside(key)] or [key for key in sources if not os.path.isabs(key)]
+    return _merged([sources[key] for key in chosen])
+
+
+def global_sources(sources: dict[str, list[str]], written: list[str]) -> list[str]:
+    """The sources of the pip runs of ``written``, global managers as :func:`global_managers` gives them."""
+    return _merged([sources.get(shlex.split(manager[len("pip:"):])[0], []) for manager in written
+                    if manager.startswith("pip:")])
 
 
 NODE_LOCKFILES = {"package-lock.json": "npm", "pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn"}
@@ -555,9 +649,8 @@ def _global_manager_of(program: str, args: list[str], path: str) -> str | None:
         return "yarn"
     if program == "brew" and args[:1] and args[0] in ("install", "uninstall", "upgrade", "reinstall"):
         return "brew"
-    pip_args = args[2:] if program.startswith("python") and args[:2] == ["-m", "pip"] else (
-        args if program in ("pip", "pip3") else None)
-    if pip_args is not None and pip_args[:1] and pip_args[0] in ("install", "uninstall"):
+    pip_args = _pip_argv(program, args) if program != "uv" else None
+    if pip_args is not None and pip_args[1][:1] and pip_args[1][0] in ("install", "uninstall"):
         shown = program
         if "/" in path or "\\" in path:  # Given by its path: a relative one depends on where the command runs.
             if not os.path.isabs(path):

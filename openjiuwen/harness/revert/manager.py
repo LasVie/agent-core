@@ -53,7 +53,9 @@ from openjiuwen.harness.revert.dependencies import (
     global_revert,
     list_global,
     list_packages,
-    pip_source_options,
+    env_sources,
+    global_sources,
+    pip_sources,
     resolve_global,
     restore_environment,
     restore_packages,
@@ -181,6 +183,8 @@ class _Before:
     """Each global package manager the call's command uses, with its package list; ``None``: it could not be read."""
     global_sudo: set[str] = field(default_factory=set)
     """The managers of ``global_before`` that the command runs through ``sudo``."""
+    global_written: dict[str, list[str]] = field(default_factory=dict)
+    """The managers of ``global_before`` as the command names them, e.g. ``pip:pip3`` for ``pip:/usr/bin/pip3``."""
     gaps: list[str] = field(default_factory=list)
     """What the call may change that is known before it runs not to be recorded."""
     others: OtherCallsMark | None = None
@@ -962,7 +966,7 @@ class RevertManager:
         if manager in ("python", "npm"):
             before = {name: old for name, (old, _new) in planning.package_changes(record, env).items()}
             return await asyncio.to_thread(restore_packages, root, env, before, manager=manager,
-                                           sources=record.install_sources)
+                                           sources=env_sources(record.pip_sources, root / env))
         target = record.packages_before[env] or {}
         current = await asyncio.to_thread(list_packages, root / env)
         diff = diff_packages(env, current, target)
@@ -1420,6 +1424,7 @@ class RevertManager:
         envs = await self._list_envs(manifest) if manifest is not None else {}
         global_before: dict[str, dict[str, str] | None] = {}
         global_sudo: set[str] = set()
+        global_written: dict[str, list[str]] = {}
         gaps: list[str] = []
         if args is not None and record.tool_name in SHELL_TOOLS:
             command = str(args.get("command") or "")
@@ -1433,6 +1438,8 @@ class RevertManager:
                 manager = await asyncio.to_thread(resolve_global, written, root)
                 if manager is not None and manager not in global_before:
                     global_before[manager] = await asyncio.to_thread(list_global, manager)
+                if manager is not None:
+                    global_written.setdefault(manager, []).append(written)
                     if written in sudo:
                         global_sudo.add(manager)
         declared: list[str] = []
@@ -1445,13 +1452,13 @@ class RevertManager:
             if per_call:  # Where the command runs: its reverse command runs there too.
                 record.cwd = str(call_dir) if call_dir is not None else None
             if record.tool_name in SHELL_TOOLS:  # Reinstalling an old version looks where the call did.
-                record.install_sources = pip_source_options(str(args.get("command") or ""), call_dir)
+                record.pip_sources = pip_sources(str(args.get("command") or ""), call_dir)
             cwd = call_dir or (self._workspace.root if self._workspace is not None else Path.cwd())
         if declared:
             record.external_backups = await self._back_up(declared, cwd)
             await self._revert_store().put_op(record)
         return _Before(record=record, manifest=manifest, envs=envs, global_before=global_before,
-                       global_sudo=global_sudo, gaps=gaps)
+                       global_sudo=global_sudo, global_written=global_written, gaps=gaps)
 
     async def _observe_after(self, before: _Before, args: dict | None, result: Any) -> OperationRecord:
         """Scan again and fill the record's changes."""
@@ -1498,7 +1505,8 @@ class RevertManager:
                 record.generated_cannot.append(unread.format(manager=manager))
                 continue
             command, cannot = global_revert(manager, old_global, new_global, sudo=manager in before.global_sudo,
-                                            sources=record.install_sources if manager.startswith("pip:") else None)
+                                            sources=global_sources(record.pip_sources,
+                                                                   before.global_written.get(manager, [])))
             if command:
                 record.generated_revert.append(command)
                 record.generated_managers.append(manager)

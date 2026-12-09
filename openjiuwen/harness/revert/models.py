@@ -132,10 +132,11 @@ class OperationRecord(BaseModel):
     their changes from this call's, so none of what they saw (workspace paths, environments, global
     packages, outside paths) is reverted; ``generated_cannot`` says so. A reverse command and a process
     the call started are its own and are still reverted."""
-    install_sources: list[str] = Field(default_factory=list)
-    """For a shell call that ran ``pip install``: the options saying where packages came from, such as
-    ``--no-index --find-links /abs/wheels``, a local path made absolute. Reinstalling an old version
-    passes them again, so a package that only that source has can come back."""
+    pip_sources: dict[str, list[str]] = Field(default_factory=dict)
+    """For a shell call that ran ``pip install``: by where each install went (``dependencies.pip_sources``),
+    the options saying where packages came from, such as ``--no-index --find-links /abs/wheels``, a local
+    path made absolute. Reinstalling an old version there passes them again, so a package that only that
+    source has can come back."""
     generated_revert: list[str] = Field(default_factory=list)
     """Shell commands built from global package lists before and after the call."""
     generated_managers: list[str] = Field(default_factory=list)
