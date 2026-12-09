@@ -274,7 +274,9 @@ files:
   确认卡写「删除定时任务 inventory-control」、选项为「同意撤销」，模型收到的说明仍是英文。
 
 阻碍原因的英文原句是 `reasons.py` 中的模板常量，产生原因的模块直接使用这些常量。`reasons.reason_text` 按同一份模板匹配并译成中文，
-字段本身也是原因时逐层翻译（例：`NOT_BACKED_UP` 的 `{error}` 是 `TOO_LARGE`）；匹配不上的原句原样显示。
+只有可能装着另一条原因的字段逐层翻译（`NOT_BACKED_UP` 的 `{error}`，例如 `TOO_LARGE`；`DECLARED_NONE` 的 `{reason}`），
+其余字段（路径、命令、程序输出）原样填回；匹配不上的原句原样显示。清单的 `OperationView.reasons` 逐条给出原因，
+宿主逐条翻译；`reason` 是它们用 `"; "` 拼接的结果，有的原因自身含 `"; "`，不能拆开再译。
 撤销动作自己写的结果说明（`RevertAction.message`，如 `COMMAND_FAILED`、`CALL_DIR_GONE`、`DENIED`）也是这里的常量，同样用 `reason_text` 翻译；
 工具和程序自己的输出（如 pip 的报错、撤销工具的回复）不翻译。动作的 `detail` 用 `presentation.detail_text` 显示：模型给的命令写来源与执行目录
 （`模型给出；在 /work/inventory 执行`），包清单生成的命令写 `按包清单生成`，恢复环境写包的变化（`foo 1.1 → 1.0，卸载 bar 2.0`）；
@@ -310,7 +312,7 @@ files:
 | 声明（`effects.py`） | `DeclarationTable.for_call` 计算，不存储 | `CallDeclaration(declaration, detail, tracked, gap)`：`detail` 是选这条声明的原因，`gap` 是可选但撤不全的缺口（不变量 28）；`EffectDeclaration` 含 `category`、`revert_tool`/`revert_args`/`revert_constants`、`revert_check` |
 | `PathBackup` | 内嵌于 `OperationRecord.external_backups` | `path`；`before`（调用前的条目，`None` 为不存在）与 `error`（调用前没备份的原因）；`after`/`after_taken`（调用后的条目）与 `after_error`（调用后没读回的原因，不变量 16） |
 | `RoundRecord` | `revert:<所属会话键>:session:<Core 会话键>:round:<6 位号>`，`revert:<所属会话键>:session:<Core 会话键>:round_seq` | 轮号、用户输入前 200 字、起止时间 |
-| `RoundView` / `OperationView` | `list_rounds` 计算，不存储 | 每个操作：`status`、`revertible`、`reason`、`interrupted`、`reverted_by`、`reverted_partly`、`revert_of`、`files`、`revert`；宿主按 `interrupted` 区分已中断与仍在运行 |
+| `RoundView` / `OperationView` | `list_rounds` 计算，不存储 | 每个操作：`status`、`revertible`、`reason`、`reasons`（逐条原因）、`interrupted`、`reverted_by`、`reverted_partly`、`revert_of`、`files`、`revert`；宿主按 `interrupted` 区分已中断与仍在运行 |
 | `RevertPlan` | `revert:<所属会话键>:plan:<id>` | `workspace_key`、`selected`、`operations`（降序）、`changed_after`（不变量 7）、`signature`、`status`、`revert_op_id`。每个操作（`PlannedOperation`）：`pulled_in`、`pulled_by`、`shared`、`irreversible`、`actions`（环境动作带 `environment_manager`，待核实命令带 `requires_verification`，每个 `RevertAction` 带 `overwrites`；调用后读不回的外部路径带 `unchecked`，不变量 16）、`blockers`，执行后 `reverted`、`partial` |
 | 待写说明 | `revert:<所属会话键>:session:<Core 会话键>:notes` | `[{"id", "text"}]`，id 为撤销单号；写进上下文并保存后移除（不变量 1） |
 | 基线清单 | `revert:<所属会话键>:session:<Core 会话键>:workspace:<工作区键>:baseline` | 每轮结束保存，下次进程复用其 stat 缓存 |

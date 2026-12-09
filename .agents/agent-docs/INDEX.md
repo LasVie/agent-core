@@ -780,6 +780,7 @@ generated: true
 | [B_20261209_0946_revert-action-text-in-chinese](bugfix/harness/B_20261209_0946_revert-action-text-in-chinese.md) | B | 中文撤销结果里动作说明和结果消息仍是英文 | Song Haoran | [D-20261129-1937-tool-undo](designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261209_0954_revert-other-session-calls](bugfix/harness/B_20261209_0954_revert-other-session-calls.md) | B | 共用工作区时另一个会话的文件被算进本次调用并被撤销删除 | Song Haoran | [D-20261129-1937-tool-undo](designs/active/D-20261129-1937-tool-undo/design.md) |
 | [B_20261209_1025_revert-release-during-round](bugfix/harness/B_20261209_1025_revert-release-during-round.md) | B | 轮还在运行时拒绝旧确认单会让出工作区锁 | Song Haoran | [D-20261129-1937-tool-undo](designs/active/D-20261129-1937-tool-undo/design.md) |
+| [B_20261209_1029_revert-reason-list](bugfix/harness/B_20261209_1029_revert-reason-list.md) | B | 中文界面里含分号的原因没有翻译，程序输出被误译 | Song Haoran | [D-20261129-1937-tool-undo](designs/active/D-20261129-1937-tool-undo/design.md) |
 | [S_01_public-api-and-construction](specs/harness/S_01_public-api-and-construction.md) | S | S_01 公开 API 表面与构造流 | yangzequ | — |
 | [S_02_deep-agent-architecture](specs/harness/S_02_deep-agent-architecture.md) | S | S_02 DeepAgent 架构 | yangzequ | — |
 | [S_03_task-loop](specs/harness/S_03_task-loop.md) | S | S_03 TaskLoop 事件体系 | yangzequ | — |
