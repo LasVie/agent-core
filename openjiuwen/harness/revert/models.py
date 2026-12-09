@@ -127,6 +127,11 @@ class OperationRecord(BaseModel):
     """For a shell or code call: the directory it ran in, absolute. Its reverse command runs there too.
     ``None`` when that is unknown (an older record, or a ``workdir`` that was not a directory as given);
     then, as when the directory is gone, the reverse command is not run."""
+    unattributed: bool = False
+    """Another session ran calls that may change the workspace while this call ran. The scans cannot tell
+    their changes from this call's, so none of what they saw (workspace paths, environments, global
+    packages, outside paths) is reverted; ``generated_cannot`` says so. A reverse command and a process
+    the call started are its own and are still reverted."""
     install_sources: list[str] = Field(default_factory=list)
     """For a shell call that ran ``pip install``: the options saying where packages came from, such as
     ``--no-index --find-links /abs/wheels``, a local path made absolute. Reinstalling an old version

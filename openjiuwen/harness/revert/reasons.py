@@ -54,6 +54,8 @@ IN_STORAGE = "it overlaps the revert storage"
 IN_SANDBOX = "the workspace runs in a sandbox, outside this machine"
 GLOBAL_IN_SANDBOX = ("the call ran in a sandbox, so what it installed, removed or changed there with {managers} "
                      "is not recorded and is not reverted")
+OTHER_SESSION_CALLS = ("another session ran tools in this workspace while it ran, so which of the changes seen then "
+                       "are its own is unknown; they are not reverted")
 
 # What a revert action reports (``RevertAction.message``) besides a tool's own reply.
 SAME_OBJECT_FAILED = "a revert on the same object failed"
@@ -117,6 +119,7 @@ _ZH = {
     IN_STORAGE: "路径与撤销存储目录重叠",
     IN_SANDBOX: "工作区位于沙箱内，无法在本机备份",
     GLOBAL_IN_SANDBOX: "调用在沙箱内执行，它用 {managers} 在沙箱里安装、卸载或升级的包没有记录，不会撤销",
+    OTHER_SESSION_CALLS: "执行期间同一工作区的另一个会话也在运行工具，这段时间的改动分不清归属，不会撤销",
     SAME_OBJECT_FAILED: "同一对象上的撤销失败，未执行",
     VERIFIED_BY_HAND: "已由人工核实完成",
     PREVIOUS_UNKNOWN: "上次执行结果未知，请人工核实效果",

@@ -162,6 +162,8 @@ def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda
     elif record.category == EffectCategory.REVERSIBLE and not record.revert_args:
         reasons.append(record.detail or NO_REVERT_COMMAND)
     reasons.extend(record.generated_cannot)
+    if record.unattributed:  # None of what its scans saw is reverted, so what they could not keep does not matter.
+        return reasons
     for change in record.changes:
         if change.kind == ChangeKind.ENVIRONMENT and change.before is not None and change.after is None:
             reasons.append(ENV_DELETED.format(env=change.key))
@@ -243,6 +245,8 @@ def summary(record: OperationRecord, *, include_stop: bool = True) -> list[str]:
     if record.revert_tool and record.revert_args:
         command = record.revert_args.get("command")
         lines.append(f"run {command}" if command else f"call {record.revert_tool}")
+    if record.unattributed:  # What its scans saw may be another session's: none of it is reverted.
+        return lines
     lines.extend(f"run {command}" for command in record.generated_revert)
     for change in record.changes:
         if change.kind == ChangeKind.ENVIRONMENT and change.before is None:

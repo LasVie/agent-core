@@ -82,7 +82,7 @@ from openjiuwen.harness.revert.effects import (
     revert_outcome,
 )
 from openjiuwen.harness.revert.external import back_up_paths, backup_changed, later_change, put_back, record_after, resolve_paths
-from openjiuwen.harness.revert.lock import WorkspaceLock
+from openjiuwen.harness.revert.lock import OtherCallsMark, WorkspaceLock, overlapped
 from openjiuwen.harness.revert.manifest import Entry, Manifest, ManifestRecord
 from openjiuwen.harness.revert.models import (
     ActionKind,
@@ -114,7 +114,7 @@ from openjiuwen.harness.tools.shell.background import BackgroundShellOutput
 from openjiuwen.harness.revert.reasons import (
     ALREADY_BACK, BLOCKED, CALL_DIR_GONE, DENIED, FAILED_CALL_COMMAND, GLOBAL_IN_SANDBOX, HOST_CHECK_FAILED,
     IN_SANDBOX, LIST_UNREAD_AFTER, LIST_UNREAD_BEFORE, MANAGER_CHANGED, NO_ANSWER, NO_CALL_DIR, NO_PROCESS_HANDLE,
-    POLICY_UNCHECKED, PREVIOUS_UNKNOWN, PROCESS_UNAVAILABLE, RESULT_UNKNOWN, SAME_OBJECT_FAILED, STILL_RUNNING,
+    OTHER_SESSION_CALLS, POLICY_UNCHECKED, PREVIOUS_UNKNOWN, PROCESS_UNAVAILABLE, RESULT_UNKNOWN, SAME_OBJECT_FAILED, STILL_RUNNING,
     TIMED_OUT, UNOBSERVED_SUBTREE, VERIFIED_BY_HAND, reason_text,
 )
 from openjiuwen.harness.revert.rail import RevertRail
@@ -141,6 +141,7 @@ REVERT_NOTE_IDS_METADATA = "revert_note_ids"
 """Message metadata key: the ids of the revert notes in that message."""
 _DB_FILENAME = "revert.db"
 _RECORD_KEY = "_revert_record"
+_OTHER_CALL_KEY = "_revert_other_call"
 _UNRECORDED = "this call was not run because revert could not record it; check the revert storage"
 _SUMMARY_LIMIT = 300
 _REVERT_TOOL_TIMEOUT_S = 300
@@ -182,6 +183,8 @@ class _Before:
     """The managers of ``global_before`` that the command runs through ``sudo``."""
     gaps: list[str] = field(default_factory=list)
     """What the call may change that is known before it runs not to be recorded."""
+    others: OtherCallsMark | None = None
+    """Other sessions' calls in the workspace right before the first scan; ``None`` without a workspace lock."""
 
 
 class _CommandNotDispatched(RuntimeError):
@@ -278,6 +281,8 @@ class RevertManager:
         """Rounds in progress per session, recording or not: a person reverts only while it has none."""
         self._inflight: set[tuple[str, int]] = set()
         self._unavailable: dict[str, str] = {}
+        self._other_calls: Counter[str] = Counter()
+        """Calls running per session that does not hold the workspace, counted on the workspace lock."""
         self._card_overrides = {}
         self._applying: set[str] = set()
         self._language = "cn"
@@ -674,10 +679,12 @@ class RevertManager:
             else:
                 detail = json.dumps(record.revert_args, default=str)
             add(ActionKind.COMMAND, str(command) if by_shell and command else record.revert_tool, detail)
-        for command in record.generated_revert:
+        # What its scans saw may be another session's: none of it is reverted (OperationRecord.unattributed).
+        scanned = not record.unattributed
+        for command in record.generated_revert if scanned else []:
             add(ActionKind.COMMAND, command, FROM_LISTS)
         completed = set(record.completed_actions)
-        for change in planning.path_changes(record):
+        for change in planning.path_changes(record) if scanned else []:
             if change.before is None:
                 add(ActionKind.DELETE, change.key)
             elif planning.needs_write(change):
@@ -690,7 +697,7 @@ class RevertManager:
                 path = self._workspace.root / change.key
                 if path.name in NODE_LOCKFILES or path.name == "package.json":
                     planned_files[path] = change.before is not None
-        for env, before in sorted(record.packages_before.items()):
+        for env, before in sorted(record.packages_before.items()) if scanned else []:
             detail = planning.package_detail(record, env)
             if before is None:
                 add(ActionKind.REMOVE_ENV, env)
@@ -700,7 +707,7 @@ class RevertManager:
                     detail = f"{WHOLE_ENVIRONMENT}: {detail}" if detail else WHOLE_ENVIRONMENT
                 add(ActionKind.RESTORE_ENV, env, detail)
                 actions[-1].environment_manager = manager
-        for backup in record.external_backups:
+        for backup in record.external_backups if scanned else []:
             if backup.error is None:
                 add(ActionKind.EXTERNAL, backup.path)
         for action in actions:
@@ -1218,6 +1225,17 @@ class RevertManager:
         self._running[session_id] -= 1
         if self._running[session_id] <= 0:
             del self._running[session_id]
+            # A call cancelled with its round never reaches after_tool.
+            self._end_other_calls(session_id, self._other_calls[session_id])
+
+    def _end_other_calls(self, session_id: str, count: int = 1) -> None:
+        """End ``count`` calls a session that does not hold the workspace counted on its lock."""
+        count = min(count, self._other_calls[session_id])
+        for _ in range(count):
+            self._workspace_lock.other_call_ended()
+        self._other_calls[session_id] -= count
+        if self._other_calls[session_id] <= 0:
+            del self._other_calls[session_id]
 
     async def _note_interrupted_reverts(self, session_id: str) -> None:
         """Tell the model about a revert that stopped half way, as when its process ended; once."""
@@ -1273,10 +1291,12 @@ class RevertManager:
         """Scan before a call that may change something, back up its declared outside paths, record its intent.
 
         If the intent cannot be recorded the call is skipped with an error result:
-        a change nobody recorded could never be reverted.
+        a change nobody recorded could never be reverted. A session that does not hold
+        the workspace records nothing; its call is counted on the workspace lock instead,
+        so a call of the holder that overlaps it is not credited with its changes.
         """
         session_id = session.get_session_id()
-        if session_id in self._unavailable or not self._running[session_id]:
+        if not self._running[session_id]:
             return
         inputs = ctx.inputs
         call_id = str(getattr(getattr(inputs, "tool_call", None), "id", "") or "")
@@ -1293,6 +1313,13 @@ class RevertManager:
         call = self._declarations.for_call(tool_name, args, card)
         if not call.tracked:
             return
+        if session_id in self._unavailable:
+            if self._workspace_lock is not None:
+                self._workspace_lock.other_call_started()
+                self._other_calls[session_id] += 1
+                ctx.extra[_OTHER_CALL_KEY] = session_id
+            return
+        others = self._workspace_lock.other_calls() if self._workspace_lock is not None else None
         try:
             store = self._revert_store()
             record = OperationRecord(
@@ -1311,10 +1338,15 @@ class RevertManager:
             inputs.tool_msg = ToolMessage(content=f"Error: {_UNRECORDED}.", tool_call_id=call_id)
             ctx.extra.setdefault("_skip_tool_calls", {})[call_id] = True
             return
+        before.others = others
         ctx.extra[_RECORD_KEY] = before
 
     async def after_tool(self, ctx: "AgentCallbackContext", exception: BaseException | None) -> None:
         """Scan again and complete the call's record with what changed and how to revert it."""
+        other = ctx.extra.pop(_OTHER_CALL_KEY, None)
+        if other is not None:
+            self._end_other_calls(other)
+            return
         before: _Before | None = ctx.extra.pop(_RECORD_KEY, None)
         if before is None:
             return
@@ -1480,6 +1512,10 @@ class RevertManager:
                 if backup.error is None:
                     changes.append(Change(kind=ChangeKind.EXTERNAL, key=backup.path))
         record.changes = changes
+        lock = self._workspace_lock
+        if before.others is not None and lock is not None and overlapped(before.others, lock.other_calls()):
+            record.unattributed = True
+            record.generated_cannot.append(OTHER_SESSION_CALLS)
         return record
 
     def _outside_file(self, tool_name: str, args: dict) -> list[str]:
