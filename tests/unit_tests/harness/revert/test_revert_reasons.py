@@ -40,3 +40,11 @@ def test_the_reasons_given_by_planning_and_declarations_are_the_ones_translated(
     assert reason_text(reason, cn=True) == "未备份 /out/b.txt（超过 32 字节）"
     declared = DeclarationTable({}, frozenset()).for_call("cron", {"action": "remove"}, None)
     assert reason_text(declared.detail, cn=True) == "已删除的定时任务无法恢复"
+
+
+def test_a_program_s_output_stays_as_written_even_when_it_reads_like_a_reason():
+    """Only a field that may hold a reason is translated (B_20261209_1029_revert-reason-list)."""
+    failed = reasons.COMMAND_FAILED.format(command="make undo", output=reasons.STILL_RUNNING)
+    assert reason_text(failed, cn=True) == "`make undo` 执行失败：it is still running"
+    unread = reasons.UNREADABLE.format(path="/x", error=reasons.STILL_RUNNING)
+    assert reason_text(unread, cn=True) == "无法备份 /x：it is still running"

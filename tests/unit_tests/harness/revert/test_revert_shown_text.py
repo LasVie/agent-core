@@ -15,13 +15,14 @@ import pytest
 from openjiuwen.harness.revert import ActionKind, RevertStatus
 from openjiuwen.harness.revert.models import RevertAction
 from openjiuwen.harness.revert.presentation import action_text, detail_text, plan_action
-from openjiuwen.harness.revert.reasons import COMMAND_FAILED, reason_text
+from openjiuwen.harness.revert.reasons import COMMAND_FAILED, FINAL_REVERT, reason_text
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.harness.revert.support import (  # noqa: F401
     agent,
     bash,
     manager,
     model,
+    ops,
     revert,
     runner,
 )
@@ -84,3 +85,17 @@ async def test_a_reverse_command_result_reads_in_chinese(tmp_path, runner):
     assert detail_text(by_op[1], cn=True) == f"模型给出；在 {cwd} 执行"
     assert result.status == RevertStatus.PARTIAL
     assert reason_text(by_op[2].message, cn=True) == f"原调用的执行目录 {ws / 'gone'} 已不存在，反向命令未执行"
+
+
+@pytest.mark.asyncio
+async def test_the_list_gives_each_reason_whole_for_the_page_to_translate(tmp_path, runner):
+    """A reason may hold "; " itself, so a page reads ``reasons`` rather than split ``reason`` (B_20261209_1029_revert-reason-list)."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    um = manager(tmp_path)
+    with scripted(model(bash("printf 1 > one.txt", "c1"))):
+        await run(agent(ws, um), "write one", "s1")
+    await revert(um, [1])
+    [view] = [v for v in (await ops(um)).values() if v.revert_of == [1]]
+    assert "; " in FINAL_REVERT and view.reasons == [FINAL_REVERT] and view.reason == FINAL_REVERT
+    assert [reason_text(r, cn=True) for r in view.reasons] == ["撤销不能再撤"]
