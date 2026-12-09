@@ -441,8 +441,12 @@ class RevertManager:
         self._card_overrides.clear()
 
     def release_session(self, session_id: str) -> bool:
-        """Let another session record and revert in this workspace; False when ``session_id`` did not hold it."""
-        return session_id not in self._applying and self._workspace_lock is not None and self._workspace_lock.release(session_id)
+        """Let another session record and revert in this workspace.
+
+        False when ``session_id`` did not hold it, or still uses it: a round of it runs or a revert of it applies.
+        """
+        return (session_id not in self._applying and not self._running[session_id]
+                and self._workspace_lock is not None and self._workspace_lock.release(session_id))
 
     def block_session(self, session_id: str) -> None:
         """Fence new rounds and confirmations once the host accepts permanent deletion."""
