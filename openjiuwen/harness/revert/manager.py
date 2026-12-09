@@ -116,7 +116,7 @@ from openjiuwen.harness.tools.shell.background import BackgroundShellOutput
 from openjiuwen.harness.revert.reasons import (
     ALREADY_BACK, BLOCKED, CALL_DIR_GONE, DENIED, FAILED_CALL_COMMAND, GLOBAL_IN_SANDBOX, HOST_CHECK_FAILED,
     IN_SANDBOX, LIST_UNREAD_AFTER, LIST_UNREAD_BEFORE, MANAGER_CHANGED, NO_ANSWER, NO_CALL_DIR, NO_PROCESS_HANDLE,
-    OTHER_SESSION_CALLS, POLICY_UNCHECKED, PREVIOUS_UNKNOWN, PROCESS_UNAVAILABLE, RESULT_UNKNOWN, SAME_OBJECT_FAILED, STILL_RUNNING,
+    OTHER_SESSION_CALLS, OTHER_SESSION_INSIDE, POLICY_UNCHECKED, PREVIOUS_UNKNOWN, PROCESS_UNAVAILABLE, RESULT_UNKNOWN, SAME_OBJECT_FAILED, STILL_RUNNING,
     TIMED_OUT, UNOBSERVED_SUBTREE, VERIFIED_BY_HAND, reason_text,
 )
 from openjiuwen.harness.revert.rail import RevertRail
@@ -519,19 +519,22 @@ class RevertManager:
             if record.workspace_key == self._workspace_key and planning.listed(record):
                 by_round.setdefault(record.round, []).append(record)
         views = []
+        seen = await self._overlapped([r for r in ops if r.workspace_key == self._workspace_key])
         for round_record in reversed(await store.rounds(session_id)):
             views.append(RoundView(
                 round=round_record.round, query=round_record.query, started_at=round_record.started_at,
                 ended_at=round_record.ended_at,
-                operations=[self._view(session_id, r) for r in by_round.get(round_record.round, [])],
+                operations=[self._view(session_id, r, seen) for r in by_round.get(round_record.round, [])],
             ))
             if limit is not None and len(views) >= limit:
                 break
         return views
 
-    def _view(self, session_id: str, record: OperationRecord) -> OperationView:
-        reasons = self._blockers(session_id, record)
-        refused = planning.refusals(record, reasons)
+    def _view(self, session_id: str, record: OperationRecord,
+              seen: list[tuple[int, planning.Obj]] | tuple = ()) -> OperationView:
+        protected = planning.protected(record, seen)
+        reasons = self._blockers(session_id, record, protected)
+        refused = planning.refusals(record, reasons, protected)
         interrupted = record.status == OpStatus.INTENDED and (session_id, record.op_id) not in self._inflight
         return OperationView(
             op_id=record.op_id, round=record.round, tool_name=record.tool_name, args_summary=record.args_summary,
@@ -541,10 +544,27 @@ class RevertManager:
             reverted_by=record.reverted_by, reverted_partly=record.reverted_partly,
             revert_of=record.revert_of, initiator=record.initiator,
             files=[c.key for c in record.changes if c.kind == ChangeKind.PATH],
-            revert=planning.summary(record, include_stop=PROCESS_UNAVAILABLE not in reasons),
+            revert=planning.summary(record, include_stop=PROCESS_UNAVAILABLE not in reasons, protected=protected),
         )
 
-    def _blockers(self, session_id: str, record: OperationRecord) -> list[str]:
+    async def _overlapped(self, records: list[OperationRecord]) -> list[tuple[int, planning.Obj]]:
+        """``planning.overlapped_objects`` of ``records``, as the workspace and outside paths are now."""
+        root = self._workspace.root if self._workspace is not None else None
+
+        def present(obj: planning.Obj) -> bool:
+            kind, key = obj
+            if kind == ChangeKind.EXTERNAL:
+                return os.path.lexists(key)
+            if kind in (ChangeKind.PATH, ChangeKind.ENVIRONMENT, ChangeKind.PACKAGE) and root is not None:
+                return os.path.lexists(root / key.split("::", 1)[0])
+            return True  # A global package: its list is not read again here.
+
+        if not any(record.unattributed for record in records):
+            return []
+        return await asyncio.to_thread(planning.overlapped_objects, records, present)
+
+    def _blockers(self, session_id: str, record: OperationRecord,
+                  protected: list[planning.Obj] | tuple[planning.Obj, ...] = ()) -> list[str]:
         if record.status == OpStatus.INTENDED and (session_id, record.op_id) in self._inflight:
             return [STILL_RUNNING]
         owner = self._storage_owner or session_id
@@ -558,6 +578,7 @@ class RevertManager:
                                if a.kind == ActionKind.WRITE and a.action_id in completed}
         reasons = planning.blockers(record, objects.has if objects is not None else (lambda _d: False),
                                  completed_paths=completed_paths)
+        reasons.extend(OTHER_SESSION_INSIDE.format(path=key) for _, key in protected)
         if record.pid is not None and f"{record.op_id}:1" not in record.completed_actions:
             if not SHELL_PROCESS_REGISTRY.receipt_available(record.ownership_receipt):
                 reasons.append(PROCESS_UNAVAILABLE)
@@ -596,6 +617,7 @@ class RevertManager:
         records = [r for r in await self._revert_store().ops(session_id) if r.workspace_key == self._workspace_key
                    and (session_id, r.op_id) not in self._inflight]
         known = {r.op_id: r for r in records}
+        seen = await self._overlapped(records)
         for op_id in selected:
             record = known.get(op_id)
             if record is None and (session_id, op_id) in self._inflight:
@@ -605,7 +627,8 @@ class RevertManager:
             if record.reverted_by is not None:
                 raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR,
                                   error_msg=f"#{op_id} was already reverted by #{record.reverted_by}")
-            blocked = planning.refusals(record, self._blockers(session_id, record))
+            protected = planning.protected(record, seen)
+            blocked = planning.refusals(record, self._blockers(session_id, record, protected), protected)
             if blocked:  # Only taken along by a newer choice; then its revertible part runs.
                 raise build_error(StatusCode.DEEPAGENT_INPUT_PARAM_ERROR,
                                   error_msg=f"#{op_id} cannot be reverted: {'; '.join(blocked)}")
@@ -624,11 +647,14 @@ class RevertManager:
                     if shared:
                         pulled_by = earlier.op_id
                         break
-            blockers = self._blockers(session_id, record)
+            protected = planning.protected(record, seen)
+            blockers = self._blockers(session_id, record, protected)
             completed = set(record.completed_actions)
             # What an earlier, partial revert already did is not done again, and is not where later changes are marked.
+            # A target where another session may have changed something is left (planning.protected).
             actions = [a for a in self._actions(record, planned_files) if a.action_id not in completed
-                       and not (a.kind == ActionKind.STOP and PROCESS_UNAVAILABLE in blockers)]
+                       and not (a.kind == ActionKind.STOP and PROCESS_UNAVAILABLE in blockers)
+                       and not planning.left_alone(a, protected)]
             operations.append(PlannedOperation(
                 op_id=record.op_id, round=record.round, tool_name=record.tool_name,
                 args_summary=record.args_summary, pulled_in=record.op_id not in selected,

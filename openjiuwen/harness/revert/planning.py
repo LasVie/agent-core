@@ -37,6 +37,7 @@ from openjiuwen.harness.revert.reasons import (
     NO_REVERT_COMMAND,
     NOT_BACKED_UP,
     NOT_STORED,
+    OTHER_SESSION_INSIDE,
     PROCESS_UNAVAILABLE,
 )
 
@@ -178,18 +179,72 @@ def blockers(record: OperationRecord, has_object: Callable[[str], bool] = lambda
     return reasons
 
 
-def refusals(record: OperationRecord, reasons: list[str]) -> list[str]:
+def refusals(record: OperationRecord, reasons: list[str], protected: list[Obj] | tuple[Obj, ...] = ()) -> list[str]:
     """Of the operation's ``blockers`` (``reasons``), those that keep it from being chosen directly.
 
-    An observation gap or an expired process handle allows partial recovery when
-    the same operation also has a recoverable effect. Its plan lists each gap.
+    An observation gap, an expired process handle or a target left alone (``protected``)
+    allows partial recovery when the same operation also has a recoverable effect. Its plan lists each gap.
     """
-    gaps = set(record.generated_cannot)
+    gaps = set(record.generated_cannot) | {OTHER_SESSION_INSIDE.format(path=key) for _, key in protected}
     if PROCESS_UNAVAILABLE in reasons:
         gaps.add(PROCESS_UNAVAILABLE)
-    if reasons and all(reason in gaps for reason in reasons) and summary(record, include_stop=PROCESS_UNAVAILABLE not in gaps):
+    if reasons and all(reason in gaps for reason in reasons) and summary(
+            record, include_stop=PROCESS_UNAVAILABLE not in gaps, protected=protected):
         return []
     return reasons
+
+
+def overlapped_objects(records: list[OperationRecord], present: Callable[[Obj], bool]) -> list[tuple[int, Obj]]:
+    """What the scans of calls that overlapped another session's calls saw (``unattributed``) and is still
+    there, with the op id of the call."""
+    return [(record.op_id, obj) for record in records if record.unattributed
+            for obj in objects(record) if obj[0] != ChangeKind.PROCESS and present(obj)]
+
+
+def _targets(record: OperationRecord) -> list[Obj]:
+    """What reverting ``record`` deletes or writes over: the targets of its delete, write, environment and
+    outside-path actions (``RevertManager._actions``); a mode is only set back, so it is not one."""
+    targets = [(ChangeKind.PATH, change.key) for change in path_changes(record)
+               if change.before is None or needs_write(change)]
+    targets += [(ChangeKind.ENVIRONMENT, env) for env in sorted(record.packages_before)]
+    return targets + [(ChangeKind.EXTERNAL, backup.path) for backup in record.external_backups if backup.error is None]
+
+
+def _inside(obj: Obj, target: Obj) -> bool:
+    """Whether ``obj`` is ``target`` or below it: deleting or writing ``target`` changes it."""
+    (kind, key), (target_kind, target_key) = obj, target
+    if target_kind == ChangeKind.ENVIRONMENT:
+        return key.split("::", 1)[0] == target_key if kind in (ChangeKind.ENVIRONMENT, ChangeKind.PACKAGE) else (
+            kind == ChangeKind.PATH and _below(key, target_key))
+    if kind == target_kind:
+        return _below(key, target_key)
+    return target_kind == ChangeKind.PATH and kind in (ChangeKind.ENVIRONMENT, ChangeKind.PACKAGE) and \
+        _below(key.split("::", 1)[0], target_key)
+
+
+def protected(record: OperationRecord, seen: list[tuple[int, Obj]]) -> list[Obj]:
+    """The targets of ``record``'s revert left alone: something a later call saw while another session's calls ran
+    (``seen``, from :func:`overlapped_objects`) is there or below it, and may be that session's.
+
+    E.g. #1 ran ``mkdir reports``; while #2 wrote ``reports/a.txt``, another session wrote ``reports/b.txt``.
+    Deleting ``reports`` would delete ``b.txt``, so it is left. A call before #1 saw nothing #1's revert
+    removes: that revert puts back what was there when #1 started.
+    """
+    later = [obj for op_id, obj in seen if op_id > record.op_id]
+    if record.unattributed or not later:
+        return []
+    return [target for target in _targets(record) if any(_inside(obj, target) for obj in later)]
+
+
+_ACTION_TARGETS = {ActionKind.DELETE: ChangeKind.PATH, ActionKind.WRITE: ChangeKind.PATH,
+                   ActionKind.REMOVE_ENV: ChangeKind.ENVIRONMENT, ActionKind.RESTORE_ENV: ChangeKind.ENVIRONMENT,
+                   ActionKind.EXTERNAL: ChangeKind.EXTERNAL}
+
+
+def left_alone(action: RevertAction, protected_targets: list[Obj]) -> bool:
+    """Whether ``action`` deletes or writes over one of the ``protected`` targets."""
+    kind = _ACTION_TARGETS.get(action.kind)
+    return kind is not None and (kind, action.target) in protected_targets
 
 
 def closure(records: list[OperationRecord], selected: set[int]) -> list[OperationRecord]:
@@ -237,9 +292,11 @@ def package_detail(record: OperationRecord, env: str) -> str:
     return ", ".join(parts)
 
 
-def summary(record: OperationRecord, *, include_stop: bool = True) -> list[str]:
-    """What reverting the operation does, one short line per kind of action."""
+def summary(record: OperationRecord, *, include_stop: bool = True,
+            protected: list[Obj] | tuple[Obj, ...] = ()) -> list[str]:
+    """What reverting the operation does, one short line per kind of action; ``protected`` targets are left."""
     lines: list[str] = []
+    skip = set(protected)
     if include_stop and record.pid is not None:
         lines.append(f"stop background process {record.pid}")
     if record.revert_tool and record.revert_args:
@@ -249,22 +306,24 @@ def summary(record: OperationRecord, *, include_stop: bool = True) -> list[str]:
         return lines
     lines.extend(f"run {command}" for command in record.generated_revert)
     for change in record.changes:
-        if change.kind == ChangeKind.ENVIRONMENT and change.before is None:
+        if change.kind == ChangeKind.ENVIRONMENT and change.before is None and (change.kind, change.key) not in skip:
             lines.append(f"delete the environment {change.key}")
-    envs = sorted(env for env, before in record.packages_before.items() if before is not None)
+    envs = sorted(env for env, before in record.packages_before.items()
+                  if before is not None and (ChangeKind.ENVIRONMENT, env) not in skip)
     for env in envs:
         detail = package_detail(record, env)
         lines.append(f"restore the packages of {env}: {detail}" if detail else f"restore the packages of {env}")
     paths = path_changes(record)
-    deletes = [c.key for c in paths if c.before is None and c.after is not None]
-    writes = [c.key for c in paths if needs_write(c)]
+    deletes = [c.key for c in paths if c.before is None and c.after is not None and (c.kind, c.key) not in skip]
+    writes = [c.key for c in paths if needs_write(c) and (c.kind, c.key) not in skip]
     if writes:
         lines.append("write back " + _names(writes))
     if deletes:
         lines.append("delete " + _names(deletes))
     lines.extend(f"restore the permissions of {change.key}: {mode_detail(change)}"
                  for change in paths if mode_detail(change))
-    lines.extend(f"put back {backup.path}" for backup in record.external_backups if backup.error is None)
+    lines.extend(f"put back {backup.path}" for backup in record.external_backups
+                 if backup.error is None and (ChangeKind.EXTERNAL, backup.path) not in skip)
     return lines
 
 
