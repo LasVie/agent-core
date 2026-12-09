@@ -45,6 +45,8 @@ design_note: null
 - 操作没有别的可撤部分时，直接选中被拒绝并给出这条原因（例子里只 `mkdir` 的 #1）。
 - 更早的重叠调用不影响：撤销 #1 恢复的是 #1 开始时的状态，其中已含更早重叠期间的改动。
 - 这些路径不在了（例如人确认归属后删掉了 `a.txt`、`b.txt`），再撤销 #1 照常删除 `reports`；之后放进去、不是重叠期间出现的文件仍按统一规则提示后删除。
+  这只适用于 #1 之前被拒、没有撤销过的情形。#1 若还建了 `one.txt`、已经部分撤销过，它记为部分撤销（`reverted_partly`），与其他留下了阻塞的撤销一样不能再撤，
+  `reports` 由人处理。没有改成可重试：那样要让这类动作像失败动作一样挂着，而清单无法说明它要等什么条件才能执行。
 
 例子修复后：#1 列出原因、`revert` 为空时不可选；`reports`、`a.txt`、`b.txt` 都留下。
 
@@ -58,7 +60,7 @@ design_note: null
 
 `tests/unit_tests/harness/revert/test_revert_other_sessions.py`：
 - 例子：#1 `mkdir reports && printf 1 > one.txt`。清单里 #1 可选、原因只有 `OTHER_SESSION_INSIDE`、`revert` 只剩删除 `one.txt`；
-  撤销单只有这一个动作，结果部分完成，`reports` 下两个文件都留下；
+  撤销单只有这一个动作，结果部分完成，`reports` 下两个文件都留下，#1 之后标为部分撤销、不可再选；
 - 只 `mkdir reports` 的 #1 直接选中被拒绝；删掉 `a.txt`、`b.txt` 并放入 `note.txt` 后，撤销 #1 删除 `reports`，`note.txt` 标为之后的改动；
 - 连带用例改为 #1 还写了 `one.txt`：`a.txt` 被重叠的 #2 重写过，不写回，`one.txt` 照常删除。
 
