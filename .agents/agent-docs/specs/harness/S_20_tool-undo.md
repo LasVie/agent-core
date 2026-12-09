@@ -108,6 +108,7 @@ files:
     锁以 `storage_dir` 下的锁文件为键：同一进程内所有管理器共用一把（宿主可以给每个会话各建一个管理器），跨进程靠文件锁
     （`portalocker`：POSIX 为 `flock`，Windows 为 `LockFileEx`）；`storage_dir` 不同的管理器互相看不到对方的锁。
     锁文件打不开或加锁出错时与被占用同样处理（本轮照常运行、不记录），原因写 `the workspace lock file <路径> could not be opened|locked: …`。人工确认也必须先取得同一把锁，执行中持有，完成后由宿主释放。旧单失效或动作选项无效时，只释放本次确认刚取得的锁；保留会话原有的锁。
+    `release_session` 在该会话的轮还在运行或撤销还在执行时返回 `False`、不放锁：例如轮运行中拒绝一张旧确认单，宿主照常调用释放，锁仍归这一轮。
     之前被占用的会话在下一次成功接纳时发 `AVAILABLE`。宿主只清除临时占用，目录变更等永久原因单独保存。
     不记录的会话仍在工作区里运行工具：它每次会写的调用（与记录时同样判断）运行期间在这把锁上计数（`WorkspaceLock.other_call_started/ended`，
     计数只在本进程内），轮结束时把被取消、没走到调用后回调的调用一并结束。持锁会话的调用在第一次扫描前和调用后扫描结束时各取一次计数，
@@ -248,7 +249,7 @@ files:
 | `bind_workspace(root, *, sandboxed, kept_dirs=frozenset())` / `check_workspace(root)` | 由 rail 调用；沙箱中不扫描文件 |
 | `async stored_session_id(owner) -> str \| None` | 从持久化数据取回宿主所有者对应的 Core 会话 ID |
 | `block_session(owner)` / `await drain_reverts(owner)` / `unblock_session(owner)` | 禁止新一轮和确认、等待已接纳的确认、在宿主放弃尚未开始销毁的删除时重新接纳。已经开始清理备份的所有者保持封锁。 |
-| `release_session(session_id) -> bool` / `async delete_session(session_id)` | 让出工作区；删除所属会话的撤销记录、确认单、基线和文件备份 |
+| `release_session(session_id) -> bool` / `async delete_session(session_id)` | 让出工作区（该会话的轮在运行或撤销在执行时返回 `False`）；删除所属会话的撤销记录、确认单、基线和文件备份 |
 
 ### RevertRail（`harness/revert/rail.py`）
 
