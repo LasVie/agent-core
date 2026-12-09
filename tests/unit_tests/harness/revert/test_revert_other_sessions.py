@@ -9,6 +9,10 @@ call that ran while the other session's call ran keeps its changes listed but
 reverts none of them, chosen or taken along. A call of the holder that overlaps
 nothing is reverted as before, and the other session records once it holds the
 workspace.
+
+What such a call saw stays when an earlier call is reverted, too: deleting a directory
+the earlier call made, or writing back a file, would take the other session's work
+with it (B_20261209_1044_revert-keep-other-session-files).
 """
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ import pytest
 from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.harness.revert import RevertStatus
 from openjiuwen.harness.revert.lock import overlapped
-from openjiuwen.harness.revert.reasons import OTHER_SESSION_CALLS
+from openjiuwen.harness.revert.reasons import OTHER_SESSION_CALLS, OTHER_SESSION_INSIDE
 from tests.unit_tests.fixtures.deep_agent_interrupts import run, scripted
 from tests.unit_tests.harness.revert.support import agent, bash, manager, model, ops, revert, runner  # noqa: F401
 
@@ -87,17 +91,19 @@ async def test_an_overlapping_call_taken_along_reverts_none_of_what_it_saw(tmp_p
     ws.mkdir()
     first, second = manager(tmp_path), manager(tmp_path)
     holder = agent(ws, first)
-    with scripted(model(bash("printf 0 > a.txt", "a0"))):
+    with scripted(model(bash("printf 0 > a.txt && printf 1 > one.txt", "a0"))):
         await run(holder, "start a", "s1")
     (ws / "a.txt").unlink()  # So the overlapping call's write is what _overlap waits for.
     await _overlap(ws, holder, second, "printf A > a.txt")
 
     plan, result = await revert(first, [1])
     assert [op.op_id for op in plan.operations] == [2, 1], "the overlapping call is taken along"
-    taken = plan.operations[0]
+    taken, chosen = plan.operations
     assert taken.actions == [] and taken.blockers == [OTHER_SESSION_CALLS]
-    assert result.status == RevertStatus.PARTIAL
-    assert (ws / "b.txt").read_text() == "B", "the other session's file stays"
+    assert [a.target for a in chosen.actions] == ["one.txt"], "a.txt was written again while the other session ran"
+    assert chosen.blockers == [OTHER_SESSION_INSIDE.format(path="a.txt")]
+    assert result.status == RevertStatus.PARTIAL and not (ws / "one.txt").exists()
+    assert (ws / "a.txt").read_text() == "A" and (ws / "b.txt").read_text() == "B", "what the overlap saw stays"
 
 
 @pytest.mark.asyncio
@@ -118,3 +124,58 @@ async def test_a_cancelled_round_of_the_other_session_does_not_mark_later_calls(
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)  # The runner may end the round itself.
     assert first._workspace_lock.other_calls()[0] == 0, "its round ended, and the call with it"
+
+
+@pytest.mark.asyncio
+async def test_a_directory_holding_the_other_session_s_file_is_not_deleted(tmp_path, runner):
+    """#1 made ``reports``; while #2 wrote ``reports/a.txt`` the other session wrote ``reports/b.txt`` (B_20261209_1044_revert-keep-other-session-files)."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    first, second = manager(tmp_path), manager(tmp_path)
+    holder = agent(ws, first)
+    with scripted(model(bash("mkdir reports && printf 1 > one.txt", "a0"))):
+        await run(holder, "make reports", "s1")
+    wait = "for i in $(seq 200); do [ -f reports/b.txt ] && break; sleep 0.05; done"
+    with scripted(model(bash(f"printf A > reports/a.txt && {wait}", "a1"), bash("printf B > reports/b.txt", "b1"))):
+        task = asyncio.create_task(run(holder, "write a", "s1"))
+        await _appears(ws / "reports/a.txt")
+        await run(agent(ws, second), "write b", "s2")
+        await task
+
+    inside = OTHER_SESSION_INSIDE.format(path="reports")
+    listed = await first.list_rounds("s1")
+    [made] = [op for r in listed for op in r.operations if op.op_id == 1]
+    assert made.revertible and made.reasons == [inside] and made.revert == ["delete one.txt"]
+    plan, result = await revert(first, [1])
+    chosen = next(op for op in plan.operations if op.op_id == 1)
+    assert [a.target for a in chosen.actions] == ["one.txt"] and chosen.blockers == [inside]
+    assert result.status == RevertStatus.PARTIAL and not (ws / "one.txt").exists()
+    assert sorted(p.name for p in (ws / "reports").iterdir()) == ["a.txt", "b.txt"], "both files stay"
+
+
+@pytest.mark.asyncio
+async def test_the_directory_is_deleted_once_what_the_overlap_saw_is_gone(tmp_path, runner):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    first, second = manager(tmp_path), manager(tmp_path)
+    holder = agent(ws, first)
+    with scripted(model(bash("mkdir reports", "a0"))):
+        await run(holder, "make reports", "s1")
+    wait = "for i in $(seq 200); do [ -f reports/b.txt ] && break; sleep 0.05; done"
+    with scripted(model(bash(f"printf A > reports/a.txt && {wait}", "a1"), bash("printf B > reports/b.txt", "b1"))):
+        task = asyncio.create_task(run(holder, "write a", "s1"))
+        await _appears(ws / "reports/a.txt")
+        await run(agent(ws, second), "write b", "s2")
+        await task
+    with pytest.raises(BaseError, match="reports is left as it is"):
+        await first.plan_revert("s1", [1])
+
+    for name in ("a.txt", "b.txt"):  # A person sorts out whose they were.
+        (ws / "reports" / name).unlink()
+    (ws / "reports" / "note.txt").write_text("mine")  # Not seen by an overlapping call: deleted with it.
+    plan, result = await revert(first, [1])
+    chosen = next(op for op in plan.operations if op.op_id == 1)
+    assert chosen.blockers == [] and not (ws / "reports").exists()
+    assert result.status == RevertStatus.PARTIAL, "#2 is taken along and reverts none of what it saw"
+    [delete] = chosen.actions
+    assert "reports/note.txt" in delete.overwrites, "a later addition is flagged, as without another session"
