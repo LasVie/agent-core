@@ -151,6 +151,8 @@ async def test_a_directory_holding_the_other_session_s_file_is_not_deleted(tmp_p
     assert [a.target for a in chosen.actions] == ["one.txt"] and chosen.blockers == [inside]
     assert result.status == RevertStatus.PARTIAL and not (ws / "one.txt").exists()
     assert sorted(p.name for p in (ws / "reports").iterdir()) == ["a.txt", "b.txt"], "both files stay"
+    [done] = [op for r in await first.list_rounds("s1") for op in r.operations if op.op_id == 1]
+    assert done.reverted_partly and not done.revertible, "what a partial revert left is not reverted later"
 
 
 @pytest.mark.asyncio
